@@ -26,7 +26,7 @@ class Kernel extends ConsoleKernel
     {
         // $schedule->command('control:diario')->dailyAt('07:00')->timezone('America/Bogota');
         // $schedule->command('revision:diaria')->dailyAt('14:58')->timezone('America/Bogota');
-        $schedule->command('control:diario')->everyMinute()->timezone('America/Bogota');
+        $schedule->command('control:diario')->dailyAt('07:00')->timezone('America/Bogota');
     }
 
     /**
