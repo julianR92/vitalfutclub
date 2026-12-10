@@ -43,13 +43,13 @@
                                                 class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 @error('tipo_plan') border-red-500 @enderror"
                                                 required onchange="handleTipoPlanChange()">
                                             <option value="">Seleccione un tipo</option>
-                                            <option value="prepago" {{ old('tipo_plan') == 'prepago' ? 'selected' : '' }}>Prepago</option>
-                                            <option value="suscripcion" {{ old('tipo_plan') == 'suscripcion' ? 'selected' : '' }}>Suscripción</option>
+                                            <option value="prepago" {{ old('tipo_plan') == 'prepago' ? 'selected' : '' }}>Pago único (prepago)</option>
+                                            <option value="suscripcion" {{ old('tipo_plan') == 'suscripcion' ? 'selected' : '' }}>Suscripción (débito automático)</option>
                                         </select>
                                         @error('tipo_plan')
                                             <p class="text-red-500 text-xs mt-1">{{ $message }}</p>
                                         @enderror
-                                        <p class="text-xs text-gray-500 mt-1">Las suscripciones tienen duración de 365 días automáticamente</p>
+                                        <p class="text-xs text-gray-500 mt-1">Suscripción = débito automático mensual con tarjeta inscrita. Pago único = se paga una sola vez.</p>
                                     </div>
 
                                     <div class="grid grid-cols-2 gap-4">
@@ -84,7 +84,7 @@
                                             <label for="valor" class="block text-sm font-medium text-gray-700 mb-2">
                                                 <i class="fas fa-dollar-sign mr-1"></i>Valor *
                                             </label>
-                                            <input type="number" name="valor" id="valor" min="0" step="0.01"
+                                            <input type="text" inputmode="numeric" autocomplete="off" data-moneda placeholder="$ 0" name="valor" id="valor"
                                                    class="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 @error('valor') border-red-500 @enderror"
                                                    value="{{ old('valor') }}" required>
                                             @error('valor')
@@ -192,6 +192,8 @@
                                 </div>
                             </div>
 
+                            @include('planes._condiciones')
+
                             <div class="mt-6 flex flex-col sm:flex-row justify-end gap-3">
                                 <a href="{{ route('planes.index') }}"
                                    class="bg-gray-500 hover:bg-gray-700 text-white hover:text-white px-6 py-2 rounded inline-flex items-center justify-center">
@@ -217,10 +219,10 @@
             const diasInfo = document.getElementById('dias-info');
 
             if (tipoPlan === 'suscripcion') {
-                numeroDiasInput.value = 365;
+                numeroDiasInput.value = 30;
                 numeroDiasInput.readOnly = true;
                 numeroDiasInput.classList.add('bg-gray-100', 'cursor-not-allowed');
-                diasInfo.textContent = 'Las suscripciones tienen duración fija de 365 días';
+                diasInfo.textContent = 'El débito automático se cobra por ciclos mensuales';
                 diasInfo.classList.add('text-blue-600', 'font-semibold');
             } else {
                 numeroDiasInput.value = '';

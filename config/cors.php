@@ -22,6 +22,7 @@ return [
     'allowed_origins' => [
         'http://localhost:4200',
         'https://vitalfutclub.com',
+        'https://www.vitalfutclub.com',
         'http://localhost:8100',
     ],
 

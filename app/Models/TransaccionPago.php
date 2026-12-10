@@ -27,7 +27,46 @@ class TransaccionPago extends Model
         'referencia_externa',
         'fecha_aprobacion',
         'ip_address',
+        'orden_id',
+        'suscripcion_id',
+        'suscripcion_cobro_id',
+        'token_id',
+        'operacion',
+        'request_id',
+        'internal_reference',
+        'intento',
+        'autorizacion',
+        'franquicia',
+        'banco',
+        'ultimos_digitos',
+        'estado_pasarela',
+        'razon',
+        'mensaje',
     ];
+
+    // Operaciones contra la pasarela (columna `operacion`)
+    const OP_SESION_PAGO = 'sesion_pago';   // sesión de pago único (redirección)
+    const OP_SESION_TOKEN = 'sesion_token'; // sesión de tokenización (redirección)
+    const OP_COLLECT = 'collect';           // cobro con token (servidor a servidor)
+    const OP_INVALIDATE = 'invalidate';     // baja del token
+    const OP_REVERSE = 'reverse';           // reverso de un cobro
+
+    const ESTADO_ERROR = 'error';           // no hubo respuesta válida de la pasarela
+
+    public function orden(): BelongsTo
+    {
+        return $this->belongsTo(OrdenPago::class, 'orden_id');
+    }
+
+    public function suscripcion(): BelongsTo
+    {
+        return $this->belongsTo(Suscripcion::class, 'suscripcion_id');
+    }
+
+    public function cobro(): BelongsTo
+    {
+        return $this->belongsTo(SuscripcionCobro::class, 'suscripcion_cobro_id');
+    }
 
     protected $casts = [
         'monto' => 'decimal:2',

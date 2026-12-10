@@ -26,9 +26,22 @@ class PerPLanes extends Model
        'cantidad_plan',
        'total_plan',
        'estado',
-       'observacion'
+       'observacion',
+       'suscripcion_id',
+       'orden_id',
+       'origen',
 
     ];
+
+    public function suscripcion(): BelongsTo
+    {
+        return $this->belongsTo(Suscripcion::class, 'suscripcion_id');
+    }
+
+    public function orden(): BelongsTo
+    {
+        return $this->belongsTo(OrdenPago::class, 'orden_id');
+    }
 
     public function persona(){
         return $this->belongsTo(Persona::class);

@@ -15,6 +15,18 @@ class TrustProxies extends Middleware
     protected $proxies;
 
     /**
+     * Proxies de confianza desde TRUSTED_PROXIES (lista separada por comas o
+     * "*"). Necesario si el hosting o un CDN se interpone: la pasarela exige
+     * la IP real del pagador y los límites de peticiones se cuentan por IP.
+     */
+    protected function proxies()
+    {
+        $configurados = config('pagos.proxies_confiables');
+
+        return $configurados ?: $this->proxies;
+    }
+
+    /**
      * The headers that should be used to detect proxies.
      *
      * @var int

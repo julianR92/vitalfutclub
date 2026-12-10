@@ -57,7 +57,35 @@ class RouteServiceProvider extends ServiceProvider
     protected function configureRateLimiting()
     {
         RateLimiter::for('api', function (Request $request) {
-            return Limit::perMinute(60)->by(optional($request->user())->id ?: $request->ip());
+            // La landing usa un único usuario de servicio: el límite se cuenta
+            // por usuario + IP para que un visitante no agote el cupo de todos.
+            return Limit::perMinute(60)->by((optional($request->user())->id ?: 'anon').'|'.$request->ip());
+        });
+
+        // --- Checkout en línea: límites propios por IP (y por documento) ---
+
+        // Consulta de documento: bajo para dificultar la enumeración de cédulas.
+        RateLimiter::for('checkout-cliente', function (Request $request) {
+            return Limit::perMinute(10)->by('checkout-cliente|'.$request->ip());
+        });
+
+        // Creación de órdenes: cada una abre una sesión en la pasarela.
+        RateLimiter::for('checkout-orden', function (Request $request) {
+            $documento = preg_replace('/\D+/', '', (string) $request->input('documento'));
+
+            return [
+                Limit::perMinute(6)->by('checkout-orden|ip|'.$request->ip()),
+                Limit::perMinutes(10, 5)->by('checkout-orden|doc|'.($documento ?: $request->ip())),
+            ];
+        });
+
+        // Página de resultado: consulta cada pocos segundos mientras espera.
+        RateLimiter::for('checkout-estado', function (Request $request) {
+            return Limit::perMinute(40)->by('checkout-estado|'.$request->ip());
+        });
+
+        RateLimiter::for('webhook', function (Request $request) {
+            return Limit::perMinute(120)->by('webhook|'.$request->ip());
         });
     }
 }

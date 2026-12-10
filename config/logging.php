@@ -67,6 +67,15 @@ return [
             'days' => 14,
         ],
 
+        // Bitácora de la pasarela de pagos. Nunca debe recibir secret_key,
+        // tranKey ni tokens de tarjeta (ver App\Services\Pagos\Redactor).
+        'pagos' => [
+            'driver' => 'daily',
+            'path' => storage_path('logs/pagos.log'),
+            'level' => 'debug',
+            'days' => (int) env('PAGOS_LOG_DIAS', 180),
+        ],
+
         'slack' => [
             'driver' => 'slack',
             'url' => env('LOG_SLACK_WEBHOOK_URL'),

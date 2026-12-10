@@ -217,7 +217,7 @@ class PlanApiController extends Controller
             ->where('visible_web', 1)
             ->where('status', 1)
             ->orderBy('orden', 'asc')
-            ->orderBy('precio_final', 'asc')
+            ->orderBy('valor', 'asc')
             ->get()
             ->map(function ($plan) {
                 return [

@@ -2,6 +2,7 @@
 
 namespace Database\Factories;
 
+use App\Models\Persona;
 use App\Models\Team;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Factories\Factory;
@@ -25,8 +26,21 @@ class UserFactory extends Factory
     public function definition()
     {
         return [
-            'name' => $this->faker->name(),
+            // users.persona_id es obligatorio: cada usuario pertenece a una persona.
+            'persona_id' => function () {
+                return Persona::create([
+                    'tipo_doc' => 'CC',
+                    'documento' => (string) $this->faker->unique()->numberBetween(10000000, 1999999999),
+                    'nombres' => 'Usuario',
+                    'apellidos' => 'De Pruebas',
+                    'direccion' => 'Calle 1 # 2-3',
+                    'correo' => $this->faker->unique()->safeEmail(),
+                ])->id;
+            },
+            'name' => mb_substr($this->faker->name(), 0, 30),
             'email' => $this->faker->unique()->safeEmail(),
+            'estado' => 1,
+            'rol' => User::ROL_ADMIN,
             'email_verified_at' => now(),
             'password' => '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi', // password
             'remember_token' => Str::random(10),

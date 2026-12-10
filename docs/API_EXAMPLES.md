@@ -1,5 +1,10 @@
 # Payment Gateway API - Postman Collection Examples
 
+> **Actualización 2026-12-09.** El checkout en línea (PlacetoPay) está documentado en [API_PAGOS.md](API_PAGOS.md), que es la referencia vigente. Cambios sobre este documento:
+> - `GET /api/cliente/{documento}` quedó obsoleto y ya solo devuelve `tipo_doc`, `documento`, `nombres`, `apellidos` y `telefono` / `correo` **enmascarados** (`fecha_nacimiento` y `direccion` llegan en `null`). Usar `POST /api/checkout/cliente`.
+> - `GET /api/ciudades/{id}/planes` solo devuelve planes activos de los tipos habilitados para la web y agrega `cobro_hoy`, `valor_recurrente`, `tarifas`, `duracion_meses`, `permanencia_meses`, `seguro`, entre otros.
+> - `POST /api/login` y `GET /api/ciudades` son públicos; el resto requiere token.
+
 ## Base URL
 ```
 http://localhost/api

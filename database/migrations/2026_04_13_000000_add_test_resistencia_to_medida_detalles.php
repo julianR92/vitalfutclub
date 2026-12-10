@@ -8,6 +8,11 @@ return new class extends Migration
 {
     public function up(): void
     {
+        // La columna ya existe en las bases creadas desde vitalfut.sql.
+        if (Schema::hasColumn('medida_detalles', 'test_resistencia')) {
+            return;
+        }
+
         Schema::table('medida_detalles', function (Blueprint $table) {
             $table->decimal('test_resistencia', 4, 1)->nullable()->after('elasticidad');
         });
@@ -15,8 +20,7 @@ return new class extends Migration
 
     public function down(): void
     {
-        Schema::table('medida_detalles', function (Blueprint $table) {
-            $table->dropColumn('test_resistencia');
-        });
+        // Sin reversa: la columna forma parte del esquema base (vitalfut.sql)
+        // y eliminarla borraría datos de medidas ya registrados.
     }
 };

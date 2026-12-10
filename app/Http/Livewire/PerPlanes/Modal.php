@@ -5,15 +5,10 @@ namespace App\Http\Livewire\PerPlanes;
 use Livewire\Component;
 use App\Models\Plan;
 use App\Models\Persona;
-use App\Models\PerPLanes;
-use App\Models\Empresa;
-use App\Models\Factura;
 use App\Models\Sede;
-use Illuminate\Support\Facades\Storage;
-use Illuminate\Support\Facades\Mail;
-use App\Mail\Notificaciones;
-// use Barryvdh\DomPDF\PDF;
-use PDF;
+use App\Services\Pagos\ElegibilidadService;
+use App\Services\Ventas\VentaPlanService;
+use Illuminate\Support\Facades\DB;
 
 class Modal extends Component
 {
@@ -33,10 +28,10 @@ class Modal extends Component
     protected function rules()
     {
         return [
-            'plan_id' => 'required',
+            'plan_id' => 'required|integer|exists:planes,id',
             'fecha_inicio' => 'required|date',
-            'cantidad_plan' => 'required|numeric|min:1|max:50',
-            'sede_id'=>'required'
+            'cantidad_plan' => 'required|integer|min:1|max:50',
+            'sede_id'=>'required|integer|exists:sedes,id'
 
         ];
     }
@@ -67,65 +62,45 @@ class Modal extends Component
         $this->mostrarModal = 'hidden';
     }
 
-    public function guardar()
+    public function guardar(VentaPlanService $ventas, ElegibilidadService $elegibilidad)
     {
-        $valores = $this->validate();
-        $plan = Plan::findOrFail($this->plan_id);
-        $calculo_dias = $this->cantidad_plan * $plan->numero_dias;
-        $calculo_clases = $this->cantidad_plan * $plan->numero_clases;
-        $total_plan = $this->cantidad_plan * $plan->precio_final;
-        $fecha_fin = date("Y-m-d", strtotime($this->fecha_inicio . "+".$calculo_dias." day"));
+        $this->validate();
 
-        $planes = new PerPLanes;
-        $planes->persona_id = $this->persona->id;
-        $planes->plan_id = $this->plan_id;
-        $planes->sede_id = $this->sede_id;
-        $planes->fecha_inicio = $this->fecha_inicio;
-        $planes->fecha_fin = $fecha_fin;
-        $planes->numero_clase= $calculo_clases;
-        $planes->cantidad_plan = $this->cantidad_plan;
-        $planes->total_plan = $total_plan;
-        $planes->estado = 1;
-        $planes->observacion = 'Asignacion Inicial';
-        $planes->save();
-        $id = $planes->id;
+        // El formulario solo ofrece planes de pago único activos; se valida
+        // también aquí porque el plan_id llega del navegador.
+        $plan = Plan::where('id', $this->plan_id)
+            ->where('tipo_plan', Plan::TIPO_PREPAGO)
+            ->where('status', 1)
+            ->first();
 
-        //generate pdf
-        $empresa = Empresa::all();
-        $plan_activo = PerPlanes::join('planes', 'planes.id', '=', 'per_planes.plan_id')->join('personas', 'personas.id', '=', 'per_planes.persona_id')->leftJoin('sedes','sedes.id', '=', 'per_planes.sede_id')->where('per_planes.persona_id', $this->persona->id)->where('per_planes.estado', 1)->get();
-        $hoy = date("Y-m-d");
-        $pdf = PDF::loadView('factura.factura', compact('empresa','plan_activo', 'hoy', 'id'));
-        Storage::disk('public')->put('facturas/'.$plan_activo[0]->documento.'/Factura-de-venta-'.$planes->id.'.pdf', $pdf->output());
+        if (! $plan) {
+            $this->addError('plan_id', 'El plan seleccionado no está disponible para venta manual.');
+            return;
+        }
 
-        //save table factura
-        $factura = new Factura;
-        $factura->per_plan_id = $id;
-        $factura->fecha_factura = $hoy;
-        $factura->ruta_factura = 'storage/public/facturas/'.$plan_activo[0]->documento.'/Factura-de-venta-'.$planes->id.'.pdf';
-        $factura->save();
+        $bloqueo = $elegibilidad->bloqueoPorPersona($this->persona->id);
 
-        //send Mail
-        $detalleCorreo = [
-            'nombres' => $plan_activo[0]->nombres . ' ' . $plan_activo[0]->apellidos,
-            'documento'=> $plan_activo[0]->documento,
-            'sede'=> $plan_activo[0]->nombre_sede,
-            'plan'=> $plan_activo[0]->nombre_plan,
-            'Subject' => 'Facturacion VitalFut N°-'.$id,
-            'adjunto' => 'SI',
-            'numero_factura'=> $id,
-            'mensaje'=>null,
+        if ($bloqueo) {
+            $this->addError('plan_id', $bloqueo['mensaje']);
+            return;
+        }
 
-        ];
+        $perPlan = DB::transaction(function () use ($ventas, $plan) {
+            return $ventas->venderPagoUnico(
+                $this->persona,
+                $plan,
+                (int) $this->sede_id,
+                $this->fecha_inicio,
+                (int) $this->cantidad_plan
+            );
+        });
 
-        $destinatarios = ['sbecerrab_96@hotmail.com', $plan_activo[0]->correo];
-        Mail::to($destinatarios)->queue(new Notificaciones($detalleCorreo));
+        // Factura PDF + registro en `factura` + correo con adjuntos.
+        $ventas->emitirFactura($perPlan);
 
         $this->emit('alert', ['title' => 'Proceso exitoso!', 'text' => 'Plan Asignado Exitosamente','icon'=>'success']);
         $this->cerrarModal();
         $this->redirectRoute('persona.detalle', ['persona'=>$this->persona->id]);
-
-
-
     }
 
     public function updated($campo)

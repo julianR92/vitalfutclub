@@ -7,6 +7,8 @@ use App\Http\Controllers\UserController;
 use App\Http\Controllers\Api\ClienteApiController;
 use App\Http\Controllers\Api\PlanApiController;
 use App\Http\Controllers\Api\CiudadApiController;
+use App\Http\Controllers\Api\CheckoutApiController;
+use App\Http\Controllers\Api\PlacetoPayWebhookController;
 
 /*
 |--------------------------------------------------------------------------
@@ -26,6 +28,12 @@ Route::middleware('auth:sanctum')->get('/user', function (Request $request) {
 Route::get('/ciudades', [CiudadApiController::class, 'getCiudades']);
 
 Route::post('/login', [AuthController::class, 'login']);
+
+// Notificación asíncrona de PlacetoPay. Pública: se autentica con la firma
+// del mensaje (secret_key) y siempre se re-consulta la sesión en la pasarela.
+Route::post('/webhooks/placetopay', [PlacetoPayWebhookController::class, 'recibir'])
+    ->middleware('throttle:webhook')
+    ->name('api.webhooks.placetopay');
 
 Route::middleware('auth:sanctum')->group(function () {
 
@@ -51,6 +59,19 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // Endpoint 5: Get all visible plans by city
     Route::get('/ciudades/{ciudadId}/planes', [CiudadApiController::class, 'getPlanesByCiudad']);
+
+    // ========================================
+    // Checkout en línea (docs/API_PAGOS.md)
+    // ========================================
+    Route::prefix('checkout')->group(function () {
+        Route::post('/cliente', [CheckoutApiController::class, 'cliente'])
+            ->middleware('throttle:checkout-cliente');
+        Route::post('/ordenes', [CheckoutApiController::class, 'crearOrden'])
+            ->middleware('throttle:checkout-orden');
+        Route::get('/ordenes/{uuid}', [CheckoutApiController::class, 'estadoOrden'])
+            ->where('uuid', '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+            ->middleware('throttle:checkout-estado');
+    });
 });
 
 

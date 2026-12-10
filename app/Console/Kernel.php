@@ -26,7 +26,16 @@ class Kernel extends ConsoleKernel
     {
         // $schedule->command('control:diario')->dailyAt('07:00')->timezone('America/Bogota');
         // $schedule->command('revision:diaria')->dailyAt('14:58')->timezone('America/Bogota');
+        // Débito automático: los cobros corren ANTES de control:diario para
+        // que un plan recién renovado no se expire por fecha.
+        $schedule->command('suscripciones:cobrar')->dailyAt('06:00')->timezone('America/Bogota')->withoutOverlapping(120);
+
         $schedule->command('control:diario')->dailyAt('07:00')->timezone('America/Bogota');
+
+        $schedule->command('suscripciones:avisos')->dailyAt('09:00')->timezone('America/Bogota')->withoutOverlapping(60);
+
+        // Respaldo del webhook de la pasarela (que no se reintenta).
+        $schedule->command('pagos:sonda')->everyTenMinutes()->withoutOverlapping(30);
     }
 
     /**

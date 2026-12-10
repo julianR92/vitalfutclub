@@ -213,8 +213,9 @@
 			let fecha_fin = doc.getElementById('fecha_fin').value;
 			let diferencia = (new Date(fecha_fin) - new Date(fecha_inicio)) / (1000 * 60 * 60 * 24);
 			
-			if (diferencia < 0) {
-				toastr.error('La fecha fin no puede ser menor a la fecha inicio', 'Atención');
+			// Solo es una ayuda en pantalla: el servidor vuelve a calcular los días.
+			if (diferencia <= 0) {
+				toastr.error('La fecha fin debe ser posterior a la fecha inicio', 'Atención');
 				return;
 			}
 			formData.append('diferencia', diferencia);
@@ -248,6 +249,15 @@
 					}
 				},
 				error: function (xhr, status, error) {
+					// Validaciones y bloqueos del servidor (p. ej. débito automático en mora).
+					if (xhr.responseJSON && xhr.responseJSON.message) {
+						Swal.fire({
+							title: 'Congelación de planes',
+							text: xhr.responseJSON.message,
+							icon: "error"
+						});
+						return;
+					}
 					toastr.error('¡Se produjo el error!' + error, 'Intenta mas tarde');
 				}
 			});

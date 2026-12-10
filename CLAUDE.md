@@ -17,6 +17,7 @@ Idioma del dominio, de la BD y de los mensajes al usuario: **español**. Zona ho
 | BD | MySQL 8 (`vitalfut.sql` es el esquema de referencia) |
 | PDF / QR | barryvdh/laravel-dompdf, simplesoftwareio/simple-qrcode |
 | CORS | fruitcake/laravel-cors |
+| Pagos | PlacetoPay Webcheckout (Avalpay) vía `Http` (Guzzle); sin SDK |
 | Entorno local | Laragon en Windows (`http://vitalfut.test`) |
 
 ## Comandos
@@ -27,31 +28,44 @@ npm install && npm run dev        # assets del panel (mix); npm run prod para pr
 php artisan serve                 # o usar el vhost de Laragon
 php artisan control:diario        # revisión diaria de planes + cumpleaños (ver abajo)
 php artisan schedule:run          # el cron de producción dispara control:diario a las 07:00
-php artisan test                  # solo existen los tests por defecto de Jetstream
+php artisan suscripciones:cobrar  # débito automático: cobros del día y reintentos (06:00)
+php artisan suscripciones:avisos  # aviso de próximo cobro y tarjeta por vencer (09:00)
+php artisan pagos:sonda           # respaldo del webhook: resuelve pagos sin estado final (cada 10 min)
+php artisan test                  # usa la BD `vitalfut_test`; necesita el cliente `mysql` en el PATH
 ```
+
+Los tests **no** corren contra la BD de trabajo: `tests/CreatesApplication.php` aborta si el nombre de la base no termina en `_test`. La BD de pruebas se crea vacía (`CREATE DATABASE vitalfut_test`) y `migrate` carga `database/schema/mysql-schema.sql` + las migraciones posteriores. La pasarela se simula con `tests/Concerns/SimulaPlacetoPay.php`.
 
 `GET /clear` (solo admin) limpia caché/config/vistas desde el navegador; existe porque el hosting no da acceso cómodo a consola.
 
 ## Estructura
 
 ```
-app/Http/Controllers/Api/   Controladores de la API pública (Ciudad, Cliente, Plan)
+app/Http/Controllers/Api/   Controladores de la API pública (Ciudad, Cliente, Plan, Checkout, webhook de PlacetoPay)
+app/Services/Pagos/         Pasarela: PlacetoPay/ (cliente HTTP), CheckoutService, ProcesadorPagos, SuscripcionService, auditoría
+app/Services/Ventas/        VentaPlanService: única implementación de la venta (per_plan + factura + correo)
 app/Http/Controllers/       AuthController (login API) + controladores del panel
 app/Http/Livewire/          Componentes del panel: Persona, PerPlanes, Ingreso, Plan, Sede, Empresa, Reportes
 app/Http/Middleware/CheckRole.php   middleware `role:admin,profesor`
-app/Console/Commands/Revision.php   comando control:diario
+app/Console/Commands/       Revision (control:diario), CobrarSuscripciones, AvisosSuscripciones, SondaPagos
+config/placetopay.php, config/pagos.php   credenciales (desde .env) y reglas de pagos
 app/Models/                 Modelos Eloquent (app/Models_old/ es código muerto)
 routes/api.php              API para la landing
 routes/web.php              Panel, agrupado por rol
 resources/views/            Blade; livewire/ para componentes; factura/ para PDFs
 docs/API_EXAMPLES.md        Ejemplos de la API (ver "Diferencias con la documentación")
+docs/API_PAGOS.md           Contrato de la API de pagos en línea (fuente de verdad para la landing)
+docs/INTEGRACION_LANDING_PAGOS.md   Guía de cambios en la landing Angular
+docs/PLAN_PASARELA_PLACETOPAY.md    Plan y hoja de ruta de la pasarela
 docs/PLR_Vitalfut_Comunidad_App.md  Propuesta de app móvil futura (no implementada)
 vitalfut.sql                Dump de estructura completo
+vitalfut_ajustes_pasarela_pagos.sql   Solo los cambios de la pasarela, para aplicar sobre una BD existente
+database/schema/mysql-schema.sql      Esquema base congelado (anterior a la pasarela); lo carga `migrate` en una BD vacía
 ```
 
 ## Base de datos
 
-**Las migraciones están incompletas**: solo cubren las tablas iniciales de 2022 y una de 2026. Tablas como `ciudades`, `planes_detalles`, `medida_*`, `sorteo*`, `torneo*`, `congelacion_planes`, `sede_user`, `pasarelas_pago`, `transacciones_pago` y varias columnas de `planes`/`sedes`/`per_planes` se crearon a mano. Para montar el proyecto se importa `vitalfut.sql`; no confiar en `migrate:fresh`. Si se cambia el esquema, crear la migración **y** actualizar el dump.
+**Las migraciones están incompletas**: solo cubren las tablas iniciales de 2022 y una de 2026. Tablas como `ciudades`, `planes_detalles`, `medida_*`, `sorteo*`, `torneo*`, `congelacion_planes`, `sede_user`, `pasarelas_pago`, `transacciones_pago` y varias columnas de `planes`/`sedes`/`per_planes` se crearon a mano. Para montar el proyecto se importa `vitalfut.sql` (trae registradas las migraciones, así `migrate` no repite nada). Alternativa: en una BD vacía, `php artisan migrate` carga `database/schema/mysql-schema.sql` (esquema base congelado, no editarlo) y aplica las migraciones posteriores. Si se cambia el esquema: crear la migración **y** actualizar `vitalfut.sql`; para producción (sin consola cómoda) entregar además un `.sql` de ajustes como `vitalfut_ajustes_pasarela_pagos.sql`. Sin `doctrine/dbal`: los cambios de tipo de columna van con `DB::statement`.
 
 ### Modelo de dominio
 
@@ -61,7 +75,12 @@ personas 1─1 users (users.persona_id)         users N─N sedes (sede_user)   
 personas 1─N per_planes N─1 planes            per_planes N─1 sedes
 per_planes 1─N ingreso        (cada fila = una clase asistida)
 per_planes 1─1 factura        (PDF en storage)
-per_planes 1─N transacciones_pago N─1 pasarelas_pago   (aún sin uso)
+planes 1─N plan_tarifas                       (valor por mes del débito automático)
+ordenes_pago N─1 planes                       (intento de compra web; 1─1 per_planes o suscripciones al aprobarse)
+suscripciones N─1 personas / planes / tokens_pago     suscripciones 1─N suscripcion_cobros 1─N transacciones_pago
+suscripciones 1─N per_planes                  (un per_plan por mes pagado)
+transacciones_pago N─1 pasarelas_pago         (una fila por operación con la pasarela)
+personas 1─N seguros
 personas 1─N congelacion_planes
 medida_sesiones 1─N medida_detalles N─1 personas
 sorteo 1─N sorteo_jugadores / sorteo_equipos 1─N sorteo_equipo_jugador
@@ -74,26 +93,38 @@ torneo 1─N torneo_jugadores
 | `users` | Cuenta de acceso | `rol`: `admin`, `profesor`, `recepcion`, `cliente`; `estado` 1/0 |
 | `ciudades` | Ciudades | `codigo` único, `estado` 1/0 |
 | `sedes` | Canchas/sedes | pertenece a ciudad; `user_id` profesor a cargo |
-| `planes` | Catálogo de planes | `valor` (int COP), `descuento` % (0-100), `tipo_plan` `prepago`\|`suscripcion`, `visible_web`, `status`, `orden` |
+| `planes` | Catálogo de planes | `valor` (int COP), `descuento` % (0-100), `tipo_plan` `prepago` (pago único) \| `suscripcion` (débito automático), `visible_web`, `status`, `orden`; débito: `duracion_meses` (NULL = indefinido), `permanencia_meses`, `preaviso_cancelacion_dias`, `multa_cancelacion_valor`; seguro: `seguro_modo` `no_aplica\|opcional\|obligatorio`, `seguro_valor`, `seguro_dias_cobro`; `acceso_todas_sedes` |
 | `planes_detalles` | Beneficios mostrados en la web | `tipo`: `beneficio`\|`restriccion`\|`caracteristica` |
-| `per_planes` | Plan comprado por una persona | `estado` 1 activo / 0 inactivo; `numero_clase` = clases **totales** compradas; `cantidad_plan` multiplicador |
+| `per_planes` | Plan comprado por una persona (en débito automático, **un periodo mensual**) | `estado` 1 activo / 0 inactivo; `numero_clase` = clases **totales** compradas; `cantidad_plan` multiplicador; `origen` `panel\|web`; `suscripcion_id`, `orden_id` |
 | `ingreso` | Asistencia a clase | `user_id` = quien registró |
 | `factura` | Factura PDF de un `per_plan` | `ruta_factura` |
 | `congelacion_planes` | Histórico de congelaciones | `tipo` `I` individual / `M` masivo |
 | `medida_sesiones` / `medida_detalles` | Medidas corporales y tests físicos | único (`medida_sesion_id`,`persona_id`) |
 | `sorteo*` | Sorteo de equipos balanceados por clasificación 1-5 | |
 | `torneo*` | Torneos y jugadores inscritos | tablas en latin1 |
-| `pasarelas_pago` / `transacciones_pago` | Preparadas para pagos en línea | modelos creados, **sin controladores ni rutas** |
+| `plan_tarifas` | Tramos de precio por mes de un plan | `mes_desde`, `mes_hasta` (NULL = en adelante), `valor` |
+| `ordenes_pago` | Compra iniciada en la web | `uuid` público; `estado` `creada\|pendiente\|procesando\|aprobada\|rechazada\|expirada\|error`; `datos_cliente` cifrado; `condiciones` = foto del plan al crear la orden |
+| `tokens_pago` | Tarjeta tokenizada por la pasarela | `token`/`subtoken` **cifrados con APP_KEY**; `estado` `activo\|invalidado\|vencido` |
+| `suscripciones` | Débito automático | `estado` `activa\|en_mora\|cancelacion_programada\|cancelada\|finalizada`; `proximo_cobro`, `dia_cobro`, `tarifas` (foto del plan) |
+| `suscripcion_cobros` | Cobro programado | `concepto` `mensualidad\|seguro\|multa`; único (`suscripcion_id`,`concepto`,`numero_ciclo`); `intentos` |
+| `seguros` | Cobertura de seguro pagada | `vigente_desde` / `vigente_hasta` |
+| `transacciones_pago` | Cada operación con la pasarela | `operacion` `sesion_pago\|sesion_token\|collect\|invalidate\|reverse`; `referencia` única por intento; sin tokens ni credenciales |
+| `pasarelas_pago` | Catálogo de pasarelas | fila `placetopay`; **sin credenciales** (van en `.env`) |
+| `webhooks_pasarela` / `pagos_auditoria` | Bitácoras de solo inserción | notificaciones recibidas y rastro de cada cambio de estado |
 
 `Plan` expone accessors (no columnas): `precio_final = valor − valor·descuento/100`, `tiene_descuento`, `ahorro`.
 
 ### Reglas de negocio clave
 
-- **Venta de plan** (`Livewire/PerPlanes/Modal::guardar`): `fecha_fin = fecha_inicio + cantidad_plan × numero_dias`; `numero_clase = cantidad_plan × numero_clases`; `total_plan = cantidad_plan × precio_final`. Crea `per_planes` (estado 1), genera la factura PDF en `storage/app/public/facturas/{documento}/`, guarda `factura` y encola un correo con adjunto. Solo ofrece planes `prepago` con `status = 1`.
+- **Venta de plan** (`App\Services\Ventas\VentaPlanService`, usado por `Livewire/PerPlanes/Modal::guardar`, los pagos web y cada mensualidad del débito): `fecha_fin = fecha_inicio + cantidad_plan × numero_dias`; `numero_clase = cantidad_plan × numero_clases`; `total_plan = cantidad_plan × precio_final`. `registrar()` crea el `per_plan` (estado 1) y `emitirFactura()` genera el PDF en `storage/app/public/facturas/{documento}/`, guarda `factura` y encola el correo. El panel solo vende planes `prepago` con `status = 1` (validado en servidor). **El seguro solo existe en las compras por la web**: el modal "Asignar Plan" lo ignora aunque el plan lo tenga como obligatorio (no lo cobra, no va en la factura, no crea fila en `seguros` ni cobros programados); el formulario del plan lo advierte.
+- **Formulario de planes** (`planes/create`, `planes/edit`, parcial `planes/_condiciones`): los campos de dinero (`data-moneda`) se muestran como `$ 149.900` y llegan así al servidor; `PlanController::normalizarDinero` los convierte a entero y deja intacto cualquier valor con decimales para que la validación lo rechace. La mensualidad es **automática** (`valor` menos `descuento`); solo si se marca "Cobrar un valor distinto al del plan" se envía `valor_mensual` (para cobros exactos que un porcentaje no da, p. ej. lista 149.900 y cobro 129.900). A eso se suman precios especiales "los primeros N meses a $X" (`promos[i][meses]`, `promos[i][valor]`); `PlanController::extraerTarifas` los convierte a los tramos de `plan_tarifas`. Sin mensualidad ni promociones no se guardan tramos y se cobra `precio_final`.
+- **Una persona, un plan** (`ElegibilidadService`): no se vende si la persona tiene un `per_plan` activo, una suscripción vigente o una orden de pago en curso. Aplica al panel y a la web.
+- **Débito automático** (`SuscripcionService`): la tarjeta se tokeniza una vez y el backend cobra cada mes con `collect`. Cada mensualidad aprobada cierra el `per_plan` anterior y abre el del nuevo periodo, con el valor del mes según `plan_tarifas`. Las condiciones (precios por mes, duración, permanencia, preaviso, multa y seguro) se copian a `ordenes_pago.condiciones` **al crear la orden** y de ahí a la suscripción al activarla: editar el plan no afecta ni a los débitos activos ni a una orden que el cliente está pagando en ese momento. Cobro rechazado: 3 intentos, uno por día, con el plan activo; al tercero se da de baja el plan y se invalida el token. Al cobrar el último mes (`duracion_meses`) se invalida el token. El seguro se cobra aparte a los `seguro_dias_cobro` días; si falla no tumba el plan.
+- **Cancelación** (`PoliticaCancelacion`): efectiva tras `preaviso_cancelacion_dias`; se cobran las mensualidades anteriores a esa fecha; multa (`multa_cancelacion_valor`, hoy 0) si se cancela dentro de la permanencia.
 - **Clases restantes** = `per_planes.numero_clase − COUNT(ingreso)`. No hay contador almacenado.
 - **Ingreso a clase** (`Livewire/Ingreso/Ingreso` y `QrScanner`): busca por documento un `per_plan` con estado 1 y registra una fila en `ingreso`.
-- **`control:diario`** (07:00 Bogotá): por cada `per_plan` activo avisa por correo si vence hoy o si queda 1 clase, y lo pasa a `estado = 0` si la fecha venció o las clases se agotaron. Además envía el resumen de cumpleaños del día. Los correos van también a una dirección de administración fija en el código.
-- **Congelación**: suma `diferencia` días a `fecha_fin` de un plan (`I`) o de todos los activos (`M`) y deja registro.
+- **`control:diario`** (07:00 Bogotá): por cada `per_plan` activo avisa por correo si vence hoy o si queda 1 clase, y lo pasa a `estado = 0` si la fecha venció o las clases se agotaron. **No** expira por fecha los `per_plan` de una suscripción que sigue cobrando (eso lo decide `suscripciones:cobrar`, que corre a las 06:00). Además envía el resumen de cumpleaños del día. La copia a administración sale de `config('pagos.correo_admin')`.
+- **Congelación** (`CongelacionPlanesController@store`): suma los días congelados a `fecha_fin` de un plan (`I`) o de todos los activos (`M`) y deja registro. Los días se calculan **en el servidor** como `fecha_fin − fecha_inicio` (1 a 365); el campo `diferencia` que envía el navegador se ignora. En débito automático (`SuscripcionService::desplazarPorCongelacion`) corre los mismos días: `proximo_cobro`, el día de cobro y la mensualidad programada; el **primer cobro del seguro** si aún no se ha intentado; y la **permanencia** (`permanencia_hasta`) si todavía no se ha cumplido. No corre la renovación anual del seguro, que va atada al vencimiento de la cobertura ya pagada (`seguros.vigente_hasta`). **No se congela** un débito con un cobro en curso (`SuscripcionService::motivoNoCongelable`): en mora/reintento, enviado a la pasarela sin respuesta, o con cancelación registrada y cobro pendiente. En la individual se rechaza con 422 y el motivo; en la masiva esos planes se omiten, se congela el resto y la respuesta los lista en `omitidos`.
 - **Solapamiento de fechas** (verify-plan): `fecha_inicio <= fin_solicitado AND fecha_fin >= inicio_solicitado`.
 
 ## Roles y rutas del panel (`routes/web.php`)
@@ -105,7 +136,7 @@ Todas bajo `auth:sanctum` + `verified`; el rol se controla con `role:` (`CheckRo
 | todos | `/` dashboard |
 | `cliente` | `/persona/historico`, `/mis-medidas` |
 | `admin`, `profesor` | personas, ingreso (+ escáner QR), reportes, medidas, torneos, sorteos |
-| `admin` | empresa, ciudades, sedes, planes (+ detalles), tablero, usuarios, congelación, `/clear` |
+| `admin` | empresa, ciudades, sedes, planes (+ detalles, tarifas, seguro), tablero, usuarios, congelación, débito automático (`/suscripciones`), pagos web (`/pagos-web`), `/clear` |
 
 El rol `recepcion` existe como constante en `User` pero ninguna ruta lo usa.
 
@@ -113,7 +144,7 @@ Patrón habitual del panel: vista Blade + endpoint `.../getData` que devuelve JS
 
 ## API para la landing Angular (`routes/api.php`)
 
-Base: `{APP_URL}/api`. Middleware `api` → `throttle:api` = **60 req/min** por usuario o IP. Respuestas con forma `{ success, data | message | errors }` (excepto login, staff y `/user`).
+Base: `{APP_URL}/api`. Middleware `api` → `throttle:api` = **60 req/min** por usuario + IP (la landing comparte un usuario de servicio). Los endpoints de checkout tienen límites propios por IP y por documento (`RouteServiceProvider`). Respuestas con forma `{ success, data | message | errors }` (excepto login, staff y `/user`).
 
 | Método | Ruta | Auth | Controlador | Uso en la landing |
 |---|---|---|---|---|
@@ -126,15 +157,44 @@ Base: `{APP_URL}/api`. Middleware `api` → `throttle:api` = **60 req/min** por 
 | POST | `/verify-plan` | Sanctum | `Api\PlanApiController@verifyPlan` | Servicio escrito, **no se llama** |
 | GET | `/planes/visibles` | Sanctum | `Api\PlanApiController@getPlanesVisibles` | Servicio escrito, **no se llama** |
 | GET | `/ciudades/{ciudadId}/planes` | Sanctum | `Api\CiudadApiController@getPlanesByCiudad` | Sí (planes por ciudad) |
+| POST | `/checkout/cliente` | Sanctum | `Api\CheckoutApiController@cliente` | Pendiente de integrar (reemplaza `/cliente/{documento}`) |
+| POST | `/checkout/ordenes` | Sanctum | `Api\CheckoutApiController@crearOrden` | Pendiente de integrar |
+| GET | `/checkout/ordenes/{uuid}` | Sanctum | `Api\CheckoutApiController@estadoOrden` | Pendiente de integrar (página de resultado) |
+| POST | `/webhooks/placetopay` | pública (firma) | `Api\PlacetoPayWebhookController@recibir` | No (la llama PlacetoPay) |
 
 Detalles que no son obvios:
 
 - **Login**: body `{ email, password }` donde `password` viaja en **Base64** (`base64_decode` en el servidor). Devuelve `{ token, user: { name, email, rol } }`; el token se llama `vital-token` y no expira (`sanctum.expiration = null`). Cada login crea un token nuevo en `personal_access_tokens`.
-- **`/cliente/{documento}`**: solo dígitos, máx. 20; hace join con `users` y exige `rol = 'cliente'`. Una persona sin usuario o con otro rol responde 404.
+- **`/cliente/{documento}`** (obsoleto): solo dígitos, máx. 20; hace join con `users` y exige `rol = 'cliente'`. Ya solo devuelve nombre y contacto **enmascarado** (antes exponía dirección, teléfono y correo de cualquier cédula).
+- **Checkout** (detalle en `docs/API_PAGOS.md`): el servidor calcula precio, fechas, sede y URL de retorno a partir de `plan_id`; exige cabecera `Idempotency-Key`; no devuelve datos personales. Una orden solo se aprueba consultando la sesión en PlacetoPay (`ProcesadorPagos::resolverOrden`), la dispare el webhook, la página de resultado o la sonda.
 - **`/verify-plan`**: `fecha_inicio >= hoy`, `fecha_fin > fecha_inicio`; busca la persona sin filtrar por rol.
 - **`/staff`**: `{ members: [{ id, name, profile_photo_path }] }`. El primer miembro está fijo en el código con foto en `{APP_URL}/assets/img/vitalfut/...`; el resto son `users` con rol `profesor` y estado 1.
-- **`/ciudades/{id}/planes`**: filtra `visible_web = 1` pero **no** `status = 1` (a diferencia de `/planes/visibles`). Ordena por `orden`, luego `valor`.
-- **CORS** (`config/cors.php`): orígenes `http://localhost:4200`, `https://vitalfutclub.com`, `http://localhost:8100`; `supports_credentials = true`. Un origen nuevo hay que añadirlo aquí.
+- **`/ciudades/{id}/planes`**: filtra `visible_web = 1`, `status = 1` y los tipos de `config('pagos.tipos_web')` (en uso: `PAGOS_TIPOS_WEB=suscripcion,prepago`, que muestra y permite pagar débito automático y pago único; si la variable falta se asume solo `suscripcion`; un mismo ajuste controla mostrar y pagar, ver `docs/API_PAGOS.md`). Ordena por `orden`, luego `valor`. La forma del plan sale de `PlanPresenter`; en débito automático `precio_final`, `tiene_descuento`, `ahorro` y `descuento` reflejan la mensualidad que realmente se cobra frente al precio de lista.
+- **CORS** (`config/cors.php`): orígenes `http://localhost:4200`, `https://vitalfutclub.com`, `https://www.vitalfutclub.com`, `http://localhost:8100`; `supports_credentials = true`. Un origen nuevo hay que añadirlo aquí.
+
+### Qué planes muestra y vende la web (`PAGOS_TIPOS_WEB`)
+
+Valor en uso: **`PAGOS_TIPOS_WEB=suscripcion,prepago`** (en `.env`; se lee en `config/pagos.php` como `pagos.tipos_web`). La landing muestra y permite pagar en línea los planes de débito automático **y** los de pago único.
+
+Un plan sale en `GET /ciudades/{id}/planes` y se acepta en `POST /checkout/ordenes` solo si cumple las tres condiciones:
+
+| Condición | Dónde se controla |
+|---|---|
+| Su `tipo_plan` está en `PAGOS_TIPOS_WEB` | `.env` del backend |
+| `visible_web = 1` | Panel → Planes ("Visible en página web") |
+| `status = 1` | Panel → Planes |
+
+| Valor de `PAGOS_TIPOS_WEB` | Efecto |
+|---|---|
+| `suscripcion,prepago` | Débito automático y pago único (**en uso**) |
+| `suscripcion` | Solo débito automático; los de pago único desaparecen de la web y su compra responde 422 `plan_no_disponible` |
+| `prepago` | Solo pago único |
+
+- Un mismo ajuste controla mostrar y pagar: no existe "visible en la web pero sin pago en línea". Para ocultar un plan concreto, desmarcar "Visible en página web" en ese plan.
+- **Si la variable falta en el `.env` se asume solo `suscripcion`**: al desplegar hay que definirla, o los planes de pago único dejan de salir en la landing.
+- Tras cambiarla: `php artisan config:clear` (o `GET /clear` desde el panel).
+- No afecta al panel: el modal "Asignar Plan" siempre vende los planes de pago único activos.
+- En los tests el valor está fijo en `suscripcion` (`phpunit.xml`), sin importar el `.env` local; los tests que necesitan pago único lo activan con `config(['pagos.tipos_web' => [...]])`.
 
 ### Diferencias entre `docs/API_EXAMPLES.md` y el código
 
@@ -168,12 +228,12 @@ Rutas: `/home`, `/home/sede/:id`, `/home/torneos`, `/planes`, `/planes/plan-chec
 3. Paso documento: `GET /cliente/{documento}`. Con 200 salta a fecha de inicio; con 404 pide los datos personales (solo se guardan en el navegador).
 4. Confirmación: arma un payload `{ plan, sede_id, cliente, fecha_inicio, fecha_fin }` con `fecha_fin = fecha_inicio + numero_dias` y **termina abriendo WhatsApp** con el resumen. No se envía nada al backend.
 
-### Pendiente para cerrar la venta en línea
+### Venta en línea: estado
 
-- No existe endpoint para crear `personas`/`users` desde la web ni para crear un `per_plan`.
-- La pasarela de pago no está integrada: faltan rutas, controladores y webhook sobre `pasarelas_pago` / `transacciones_pago`.
-- `verify-plan` debería llamarse antes de confirmar para evitar planes solapados.
-- Al implementarlo, reutilizar la lógica de `PerPlanes/Modal::guardar` (cálculo de fechas, factura, correo) en lugar de duplicarla; el payload del front ya trae los campos necesarios, pero el servidor debe recalcular precio y fechas a partir de `plan_id`.
+- **Backend listo**: checkout, webhook, sonda, débito automático, seguro, cancelación, panel de administración y auditoría (ver `docs/API_PAGOS.md`).
+- **Falta en la landing**: consumir los endpoints de checkout, la página `/planes/resultado/:orden`, los textos legales y el endurecimiento de seguridad (ver `docs/INTEGRACION_LANDING_PAGOS.md`). Hasta entonces la landing sigue terminando en WhatsApp.
+- **Falta con Avalpay/PlacetoPay**: registrar la URL del webhook (`{APP_URL}/api/webhooks/placetopay`), confirmar firma SHA-256, credenciales de producción y certificación.
+- **Fuera de alcance por ahora**: cambio de tarjeta por el cliente, cancelación autoservicio y factura electrónica DIAN.
 
 ### Contrato compartido
 
@@ -183,10 +243,17 @@ Un cambio en la forma de las respuestas de `Api\*Controller` obliga a actualizar
 
 - **Nombre del modelo `PerPLanes`**: el archivo es `app/Models/PerPLanes.php` pero el código lo referencia también como `PerPlanes` y `Perplanes`. En Windows funciona; en Linux el autoload PSR-4 distingue mayúsculas. Usar siempre `PerPLanes` en código nuevo y no renombrar el archivo sin revisar todas las referencias.
 - `PerPLanes::getClasesRestantesAttribute` usa `$this->plan`, pero la relación se llama `planes`; además trata `numero_clase` como clases usadas. No usar ese accessor: calcular con el conteo de `ingreso`.
-- `PlanApiController@getPlanesVisibles` hace `orderBy('precio_final')` en la consulta SQL y `precio_final` es un accessor, no una columna; por lectura del código debería fallar con 500 (no se ejecutó para confirmarlo). La landing no lo usa hoy.
+- **PHP 7.4 en local y en el dump**: no usar sintaxis de PHP 8 (enums, `match`, promoción de propiedades en el constructor, `?->`).
+- **Pagos**: el `secret_key` solo vive en `.env`; nunca en BD, logs ni en la landing. Los tokens de tarjeta se guardan cifrados con `APP_KEY`: **cambiar `APP_KEY` deja inservibles los débitos activos**. Todo lo que se guarde o se escriba en logs sobre la pasarela pasa por `App\Services\Pagos\Redactor`.
+- **Pagos**: un error de red en un cobro con token **no** es un rechazo (el cargo pudo hacerse): el cobro queda `en_proceso` y se reenvía la misma referencia; no generar una referencia nueva para reintentar por timeout.
+- **Pagos**: no aprobar nada a partir del cuerpo del webhook ni de parámetros del navegador; siempre `ProcesadorPagos::resolverOrden`.
+- **Pagos**: la pasarela devuelve los rechazos solo como código (p. ej. `51`). `RegistroTransacciones::aplicarRespuesta` guarda el código en `transacciones_pago.razon` y un texto claro en `mensaje` usando `App\Services\Pagos\CodigosRechazo` (fraude, pérdida o robo salen con un texto genérico). Para un código nuevo, agregarlo a `CodigosRechazo::MENSAJES`, sin punto final.
 - `Factura`, `Ingreso`, `Sorteo*`, `Torneo*` y `SedeUser` no definen `$fillable`: se guardan asignando propiedades, no con `create()`.
 - Muchas acciones destructivas del panel son rutas `GET` (`/torneo/delete/{id}`, `/users/delete/{id}`, ...). Mantener el patrón existente salvo que se pida refactorizar.
-- Los correos se envían con `Mail::...->queue()`; con `QUEUE_CONNECTION=sync` salen en la misma petición.
+- Los correos se envían con `Mail::...->queue()`; con `QUEUE_CONNECTION=sync` salen en la misma petición. En pagos, un fallo de correo o de PDF nunca revierte el pago (se registra en el log `pagos`).
+- `control:diario` hace `DB::reconnect()` solo fuera de una transacción (los tests corren dentro de una).
+- **Rastro de los cron**: el programador descarta la salida de consola, así que cada comando programado escribe su resumen en un log **aunque no haya nada que procesar** (si un día falta la línea, el cron no corrió). `suscripciones:cobrar`, `suscripciones:avisos` y `pagos:sonda` (una línea cada 10 min) van al log `pagos` (`storage/logs/pagos-AAAA-MM-DD.log`, 180 días); `control:diario` va a `storage/logs/laravel.log`. Un comando programado nuevo debe hacer lo mismo.
+- El CSS del panel (`public/css/app.css`) está purgado: una clase de Tailwind que no exista ya en el archivo no se pinta hasta correr `npm run dev`/`prod`.
 - El usuario de servicio de la landing y su contraseña quedan dentro del bundle JS público. Cualquier endpoint bajo `auth:sanctum` de `routes/api.php` es, en la práctica, accesible por cualquiera: no exponer ahí datos sensibles ni operaciones de escritura sin una validación adicional.
 - No commitear `.env`. No copiar credenciales del `environment` de Angular a este repositorio.
 - Mensajes de commit del repo: `feat(descripcion en español)` / `fix(...)`.

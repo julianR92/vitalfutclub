@@ -133,6 +133,13 @@ Route::middleware(['auth:sanctum', 'verified', 'role:admin'])->group(function ()
     Route::get('/users/edit/{persona_id}', [App\Http\Controllers\UserController::class, 'edit'])->name('users.edit');
     Route::get('/users/delete/{user_id}', [App\Http\Controllers\UserController::class, 'delete'])->name('delete.edit');
 
+    // Débito automático y pagos web
+    Route::get('/suscripciones', [App\Http\Controllers\SuscripcionController::class, 'index'])->name('suscripciones.index');
+    Route::get('/suscripciones/{suscripcion}', [App\Http\Controllers\SuscripcionController::class, 'show'])->whereNumber('suscripcion')->name('suscripciones.show');
+    Route::post('/suscripciones/{suscripcion}/cancelar', [App\Http\Controllers\SuscripcionController::class, 'cancelar'])->whereNumber('suscripcion')->name('suscripciones.cancelar');
+    Route::post('/suscripciones/cobros/{cobro}/reintentar', [App\Http\Controllers\SuscripcionController::class, 'reintentarCobro'])->whereNumber('cobro')->name('suscripciones.cobros.reintentar');
+    Route::get('/pagos-web', [App\Http\Controllers\SuscripcionController::class, 'pagos'])->name('pagos.index');
+
     // Congelación de planes
     Route::get('/congelacion-plan/index', [App\Http\Controllers\CongelacionPlanesController::class, 'index'])->name('congelacion.index');
     Route::post('/congelacion-plan', [App\Http\Controllers\CongelacionPlanesController::class, 'store'])->name('congelacion.store');

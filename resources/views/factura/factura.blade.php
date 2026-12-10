@@ -68,6 +68,25 @@ hr {
   
 }
 
+.right {
+  text-align: right;
+}
+
+.left {
+  text-align: left;
+}
+
+/* Datos del cliente: una línea por dato, sin encimarse aunque el texto salte de línea */
+.dato {
+  margin-bottom: 7px;
+  line-height: 1.3;
+}
+
+.tabla-items th,
+.tabla-items td {
+  padding: 7px 10px;
+}
+
 
         </style>
     </head>
@@ -89,32 +108,30 @@ hr {
 </div>
 
 
-<div style="">
-    
-    <div style="width:100%!important;padding-top:3px!important;">
-    <div style="float: left;width:65%;">     
-            <p class="mb-0" style="float: left;font-weight:bold;font-size:18px;">{{$empresa[0]->razon_social}}</p><br>
-            <div style="float: left;"><p>{{$empresa[0]->nit}}</p></div><br><br>
-            <div style="float: left">Cliente: <b>{{$plan_activo[0]->nombres}} {{$plan_activo[0]->apellidos}}</b></div><br>
-            <div style="float: left">CC o Nit: <b>{{$plan_activo[0]->documento}}</b></div><br>
-            <div style="float: left">Direccion: <b>{{$plan_activo[0]->direccion}}</b></div><br>
-            <div style="float: left">Tel: <b>{{$plan_activo[0]->telefono}}</b></div><br>
-            <div style="float: left">Correo: <b>{{$plan_activo[0]->correo}}</b></div><br>
-    </div>
+<div style="clear:both;padding-top:8px;">
+    <div style="font-weight:bold;font-size:18px;">{{$empresa[0]->razon_social}}</div>
+    <div style="margin-bottom:24px;">{{$empresa[0]->nit}}</div>
 
-<div style="float:right;width:35%;">
-    <br><br>
-<h3 class="text-dark mb-0" style="float:right;"></h3><br>
-<div style="float:right;">Inicio:<b>{{$plan_activo[0]->fecha_inicio}}</b></div><br>
-<div style="float:right;">Fin: <b>{{$plan_activo[0]->fecha_fin}}</b></div><br>
-
-</div>
-    </div>
+    <table style="width:100%;border:0;border-collapse:collapse;">
+        <tr>
+            <td style="width:68%;vertical-align:top;padding:0;">
+                <div class="dato">Cliente: <b>{{$plan_activo[0]->nombres}} {{$plan_activo[0]->apellidos}}</b></div>
+                <div class="dato">CC o Nit: <b>{{$plan_activo[0]->documento}}</b></div>
+                <div class="dato">Direccion: <b>{{$plan_activo[0]->direccion}}</b></div>
+                <div class="dato">Tel: <b>{{$plan_activo[0]->telefono}}</b></div>
+                <div class="dato">Correo: <b>{{$plan_activo[0]->correo}}</b></div>
+            </td>
+            <td style="width:32%;vertical-align:top;padding:0;text-align:right;">
+                <div class="dato">Inicio: <b>{{$plan_activo[0]->fecha_inicio}}</b></div>
+                <div class="dato">Fin: <b>{{$plan_activo[0]->fecha_fin}}</b></div>
+            </td>
+        </tr>
+    </table>
 </div>
 
 </div>
-<div style="position:relative;margin-top:240px">
-<table style="border: 2px solid black; width:100%">
+<div style="margin-top:18px">
+<table class="tabla-items" style="border: 2px solid black; width:100%">
 <thead  style="border-collapse:collapse; border: 2px solid black;" class="thead-dark">
 <tr>
     <th class="center">#</th>    
@@ -129,8 +146,15 @@ hr {
     <td class="center">{{$plan->cantidad_plan}}</td>
     
     <td class="left">{{$plan->nombre_plan}}</td>
-    <td class="right">${{number_format($plan->valor, 2)}}</td>
-    
+    <td class="right">$ {{ number_format($plan->valor, 0, ',', '.') }}</td>
+
+</tr>
+@endforeach
+@foreach(($lineasExtra ?? []) as $linea)
+<tr>
+    <td class="center">1</td>
+    <td class="left">{{ $linea['descripcion'] }}</td>
+    <td class="right">$ {{ number_format($linea['valor'], 0, ',', '.') }}</td>
 </tr>
 @endforeach
 
@@ -138,14 +162,13 @@ hr {
 
 </tbody>
 </table>
-<div class="position:relative;top:450px;">
-<table style="padding-left:480px!important;width:100%">
-<tbody style="padding-left:480px!important;">
+<div>
+<table style="width:100%;border:0;margin-top:10px;">
+<tbody>
     <tr>
-        <td class="left">
-            <strong class="text-dark">Total:</strong> </td>
-        <td class="right">
-            <strong class="font-weight:bold;font-size:18px;">${{number_format($plan_activo[0]->total_plan, 2)}}</strong>
+        <td class="right" style="padding:7px 10px;">
+            <strong class="text-dark">Total:</strong>&nbsp;&nbsp;&nbsp;
+            <strong>$ {{ number_format($totalFactura ?? $plan_activo[0]->total_plan, 0, ',', '.') }}</strong>
         </td>
     </tr>
 </tbody>
@@ -153,14 +176,14 @@ hr {
 </div>
 </div>
 <div>
- <div style="position:relative;margin-top:50px;">
+ <div style="position:relative;margin-top:26px;">
   <p><b>Contacto:</b>  314-2172666</p>
   <p style="line-height:10%;"><b>Correo:</b> vitalfutclub@gmail.com</p>
- </div><br>
-  <div style="position:relative;margin-top:50px;">
+ </div>
+  <div style="position:relative;margin-top:22px;">
      <hr> 
   </div>
-  <div  style="position:relative;;margin-top:20px;text-align:center">
+  <div  style="position:relative;margin-top:12px;text-align:center">
     <p style="font-size:10px; font-weigth:bold;"><b>El servicio es personal e intransferible, una vez cancelado no es reembolsable ni congelable</b></p>
     <p style="font-size:14px; font-weigth:bold;"><b>#LaFelicidadSeEntrena</b></p>
   </div>

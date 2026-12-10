@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Ciudad;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Log;
+use App\Services\Pagos\PlanPresenter;
 
 class CiudadApiController extends Controller
 {
@@ -177,52 +178,24 @@ class CiudadApiController extends Controller
                 ], 404);
             }
 
-            // Step 2: Get visible plans for this city with eager loading
+            // Step 2: planes activos, visibles y de un tipo habilitado para la web
+            // (config/pagos.php: hoy solo débito automático).
             $planes = $ciudad->planes()
                 ->with([
                     'detalles' => function ($query) {
                         $query->orderBy('orden');
                     },
+                    'tarifas',
                     'sede:id,nombre_sede,direccion,telefono,persona_cargo'
                 ])
                 ->where('visible_web', true)
+                ->where('status', 1)
+                ->whereIn('tipo_plan', (array) config('pagos.tipos_web', []))
                 ->orderBy('orden', 'asc')
                 ->orderBy('valor', 'asc')
                 ->get()
                 ->map(function ($plan) {
-                    return [
-                        'id' => $plan->id,
-                        'nombre_plan' => $plan->nombre_plan,
-                        'numero_clases' => $plan->numero_clases,
-                        'numero_dias' => $plan->numero_dias,
-                        'valor' => $plan->valor,
-                        'precio_final' => $plan->precio_final,
-                        'descuento' => $plan->descuento,
-                        'tiene_descuento' => $plan->tiene_descuento,
-                        'ahorro' => $plan->ahorro,
-                        'tipo_plan' => $plan->tipo_plan,
-                        'descripcion_corta' => $plan->descripcion_corta,
-                        'visible_web' => $plan->visible_web,
-                        'orden' => $plan->orden,
-                        'sede' => $plan->sede ? [
-                            'id' => $plan->sede->id,
-                            'nombre_sede' => $plan->sede->nombre_sede,
-                            'direccion' => $plan->sede->direccion,
-                            'telefono' => $plan->sede->telefono,
-                            'persona_cargo' => $plan->sede->persona_cargo
-                        ] : null,
-                        'detalles' => $plan->detalles->map(function ($detalle) {
-                            return [
-                                'id' => $detalle->id,
-                                'plan_id' => $detalle->plan_id,
-                                'titulo' => $detalle->titulo,
-                                'descripcion' => $detalle->descripcion,
-                                'icono' => $detalle->icono,
-                                'orden' => $detalle->orden,
-                                'tipo' => $detalle->tipo
-                            ];
-                        })
-                    ];
+                    return PlanPresenter::paraLanding($plan);
                 });
 
             // Step 3: Return response

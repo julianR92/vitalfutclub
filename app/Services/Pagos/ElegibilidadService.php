@@ -1,0 +1,82 @@
+<?php
+
+namespace App\Services\Pagos;
+
+use App\Models\OrdenPago;
+use App\Models\PerPLanes;
+use App\Models\Persona;
+use App\Models\Suscripcion;
+use Carbon\Carbon;
+
+/**
+ * Regla "una persona, un plan": antes de vender se verifica por cédula que
+ * no haya plan activo, débito automático vigente ni un pago en curso.
+ */
+class ElegibilidadService
+{
+    const PLAN_ACTIVO = 'plan_activo';
+    const SUSCRIPCION_ACTIVA = 'suscripcion_activa';
+    const PAGO_PENDIENTE = 'pago_pendiente';
+
+    /**
+     * Motivo por el que NO se puede vender un plan a este documento, o null
+     * si se puede.
+     *
+     * @return array|null ['codigo' => string, 'mensaje' => string]
+     */
+    public function bloqueoPorDocumento(string $documento, ?int $ignorarOrdenId = null): ?array
+    {
+        $persona = Persona::where('documento', $documento)->first();
+
+        if ($persona) {
+            $bloqueo = $this->bloqueoPorPersona($persona->id);
+
+            if ($bloqueo) {
+                return $bloqueo;
+            }
+        }
+
+        $ordenAbierta = OrdenPago::abiertas()
+            ->where('documento', $documento)
+            ->when($ignorarOrdenId, function ($q) use ($ignorarOrdenId) {
+                $q->where('id', '!=', $ignorarOrdenId);
+            })
+            ->where(function ($q) {
+                // Una orden "creada"/"pendiente" ya vencida no bloquea: el
+                // pagador no terminó y puede volver a intentarlo.
+                $q->where('estado', OrdenPago::ESTADO_PROCESANDO)
+                    ->orWhereNull('expira_en')
+                    ->orWhere('expira_en', '>', Carbon::now());
+            })
+            ->exists();
+
+        if ($ordenAbierta) {
+            return [
+                'codigo' => self::PAGO_PENDIENTE,
+                'mensaje' => 'Ya hay un pago en proceso para este documento. Espera unos minutos a que termine antes de intentar de nuevo.',
+            ];
+        }
+
+        return null;
+    }
+
+    /** @return array|null ['codigo' => string, 'mensaje' => string] */
+    public function bloqueoPorPersona(int $personaId): ?array
+    {
+        if (PerPLanes::where('persona_id', $personaId)->where('estado', PerPLanes::ESTADO_ACTIVO)->exists()) {
+            return [
+                'codigo' => self::PLAN_ACTIVO,
+                'mensaje' => 'Este documento ya tiene un plan activo.',
+            ];
+        }
+
+        if (Suscripcion::where('persona_id', $personaId)->vigentes()->exists()) {
+            return [
+                'codigo' => self::SUSCRIPCION_ACTIVA,
+                'mensaje' => 'Este documento ya tiene un débito automático vigente.',
+            ];
+        }
+
+        return null;
+    }
+}

@@ -7,6 +7,7 @@ use App\Models\Persona;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
+use App\Services\Pagos\Redactor;
 
 class ClienteApiController extends Controller
 {
@@ -92,28 +93,27 @@ class ClienteApiController extends Controller
                 ], 404);
             }
 
-            // Step 4: Return success response with all client data
+            // Step 4: respuesta mínima. Este endpoint es alcanzable por cualquiera
+            // (el token de servicio de la landing es público), así que ya NO
+            // entrega dirección, fecha de nacimiento, correo ni teléfono completos.
+            // Obsoleto: la landing debe usar POST /api/checkout/cliente.
             return response()->json([
                 'success' => true,
                 'data' => [
-                    'id' => $cliente->id,
                     'tipo_doc' => $cliente->tipo_doc,
                     'documento' => $cliente->documento,
                     'nombres' => $cliente->nombres,
                     'apellidos' => $cliente->apellidos,
-                    'fecha_nacimiento' => $cliente->fecha_nacimiento,
-                    'direccion' => $cliente->direccion,
-                    'telefono' => $cliente->telefono,
-                    'correo' => $cliente->correo,
-                    'created_at' => $cliente->created_at,
-                    'updated_at' => $cliente->updated_at
+                    'fecha_nacimiento' => null,
+                    'direccion' => null,
+                    'telefono' => Redactor::enmascararTelefono($cliente->telefono),
+                    'correo' => Redactor::enmascararCorreo($cliente->correo),
                 ]
             ], 200);
 
         } catch (\Exception $e) {
             // Step 5: Handle unexpected errors
             Log::error('Error al obtener cliente por documento', [
-                'documento' => $documento,
                 'error' => $e->getMessage(),
                 'trace' => $e->getTraceAsString()
             ]);
