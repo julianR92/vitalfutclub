@@ -53,7 +53,7 @@ class Sede extends Model
 
     public function perPlanes(): HasMany
     {
-        return $this->hasMany(PerPlanes::class, 'sede_id');
+        return $this->hasMany(PerPLanes::class, 'sede_id');
     }
 
      /**

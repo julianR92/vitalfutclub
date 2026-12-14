@@ -39,7 +39,7 @@ class Persona extends Model
     }
 
     public function perPlanes(){
-        return $this->hasMany(PerPlanes::class);
+        return $this->hasMany(PerPLanes::class);
     }
 
     public function factura(){

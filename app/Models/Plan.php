@@ -76,7 +76,7 @@ class Plan extends Model
 
     public function perPlanes(): HasMany
     {
-        return $this->hasMany(PerPlanes::class);
+        return $this->hasMany(PerPLanes::class);
     }
 
 

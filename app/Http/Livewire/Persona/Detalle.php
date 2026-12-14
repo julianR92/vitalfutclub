@@ -53,7 +53,7 @@ class Detalle extends Component
     public function render()
     {
         return view('livewire.persona.detalle', ['personas' => $this->persona,
-        'planes' => PerPlanes::join('planes', 'planes.id', '=', 'per_planes.plan_id')
+        'planes' => PerPLanes::join('planes', 'planes.id', '=', 'per_planes.plan_id')
          ->where('per_planes.persona_id', $this->persona->id)
          ->leftjoin('ingreso', 'ingreso.per_plan_id', '=', 'per_planes.id')
          ->leftjoin('sedes', 'sedes.id', '=', 'per_planes.sede_id')
@@ -78,7 +78,7 @@ class Detalle extends Component
     }
 
     public function downloadQr($id){
-        $plan = Perplanes::select('per_planes.id', 'personas.nombres', 'personas.apellidos', 'personas.documento', 'per_planes.fecha_inicio', 'per_planes.fecha_fin')
+        $plan = PerPLanes::select('per_planes.id', 'personas.nombres', 'personas.apellidos', 'personas.documento', 'per_planes.fecha_inicio', 'per_planes.fecha_fin')
                 ->join('personas', 'personas.id', '=', 'per_planes.persona_id')
                 ->where('per_planes.id', $id)->get()->first();
          $data = [

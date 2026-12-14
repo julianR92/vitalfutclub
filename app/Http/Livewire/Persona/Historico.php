@@ -25,7 +25,7 @@ class Historico extends Component
         {
                 return view('livewire.persona.historico', [
         'personas' => $this->persona,
-        'planes' => PerPlanes::join('planes', 'planes.id', '=', 'per_planes.plan_id')
+        'planes' => PerPLanes::join('planes', 'planes.id', '=', 'per_planes.plan_id')
             ->join('factura', 'factura.per_plan_id', '=', 'per_planes.id')
             ->leftJoin('ingreso', 'ingreso.per_plan_id', '=', 'per_planes.id')
             ->where('per_planes.persona_id', Auth::user()->persona_id)
@@ -70,7 +70,7 @@ class Historico extends Component
 
              public function downloadQr($id){
 
-            $plan = Perplanes::select('per_planes.id', 'personas.nombres', 'personas.apellidos', 'personas.documento', 'per_planes.fecha_inicio', 'per_planes.fecha_fin')
+            $plan = PerPLanes::select('per_planes.id', 'personas.nombres', 'personas.apellidos', 'personas.documento', 'per_planes.fecha_inicio', 'per_planes.fecha_fin')
                     ->join('personas', 'personas.id', '=', 'per_planes.persona_id')
                     ->where('per_planes.id', $id)->get()->first();
              $data = [

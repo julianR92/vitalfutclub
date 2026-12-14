@@ -45,7 +45,7 @@ class Revision extends Command
 
         // --- REVISION DE PLANES ---
         try {
-            $perplanes = Perplanes::where('estado', 1)->get();
+            $perplanes = PerPLanes::where('estado', 1)->get();
             $this->info("[control:diario] Planes activos encontrados: {$perplanes->count()}");
 
             foreach ($perplanes as $perplan) {
@@ -93,7 +93,7 @@ class Revision extends Command
                     }
 
                     if (! $renovacionAutomatica && date('Y-m-d') > $perplan->fecha_fin) {
-                        $updatePer         = Perplanes::findOrFail($perplan->id);
+                        $updatePer         = PerPLanes::findOrFail($perplan->id);
                         $updatePer->estado = 0;
                         $updatePer->save();
                         $this->info("[control:diario] Perplan ID {$perplan->id} desactivado por fecha vencida");
@@ -101,7 +101,7 @@ class Revision extends Command
                     }
 
                     if ($resta <= 0) {
-                        $updatePer         = Perplanes::findOrFail($perplan->id);
+                        $updatePer         = PerPLanes::findOrFail($perplan->id);
                         $updatePer->estado = 0;
                         $updatePer->save();
                         $this->info("[control:diario] Perplan ID {$perplan->id} desactivado por clases agotadas");
