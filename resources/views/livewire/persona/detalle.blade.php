@@ -201,13 +201,12 @@
                 }).then((result) => {
                     if (result.isConfirmed) {
                         Livewire.emitTo('per-planes.editar', 'eliminar', $perplanes);
-                        Swal.fire(
-                            'Registro eliminado!',
-                            'Registro eliminado correctamente.',
-                            'success',
-                        )
                     }
                 })
+            });
+            // El servidor confirma la eliminación: solo entonces se avisa y se recarga.
+            Livewire.on('planEliminado', (e) => {
+                Swal.fire('Registro eliminado!', e.text, 'success').then(() => location.reload());
             });
             $('.div-principal').ready(function () {
                 if ($(window).width() < 640) {
