@@ -49,6 +49,9 @@
                             <a href="{{ route('pagos.index') }}" class="bg-gray-500 hover:bg-gray-700 text-white hover:text-white px-4 py-2 rounded inline-flex items-center">
                                 <i class="fas fa-receipt mr-2"></i>Pagos web
                             </a>
+                            <a href="{{ route('suscripciones.auditoria') }}" class="bg-gray-500 hover:bg-gray-700 text-white hover:text-white px-4 py-2 rounded inline-flex items-center">
+                                <i class="fas fa-clipboard-list mr-2"></i>Auditoría
+                            </a>
                         </form>
 
                         <div class="overflow-x-auto">

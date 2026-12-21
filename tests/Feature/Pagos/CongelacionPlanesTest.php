@@ -156,31 +156,36 @@ class CongelacionPlanesTest extends TestCase
         $suscripcion = $this->contratar('1090000003');
         $perPlan = $this->perPlan($suscripcion);
 
-        // Llega el día del cobro y la tarjeta es rechazada: queda en reintento.
+        // Llega el día del cobro y la tarjeta es rechazada: el plan queda suspendido.
         $this->p2pColaCobros = ['REJECTED'];
         Carbon::setTestNow(Carbon::parse('2027-02-10 06:00:00', 'America/Bogota'));
         $this->artisan('suscripciones:cobrar');
         $this->assertSame(Suscripcion::ESTADO_EN_MORA, $suscripcion->fresh()->estado);
+        $this->assertEquals(0, $perPlan->fresh()->estado);
 
+        // Un plan suspendido no está activo: no hay nada que congelar.
         $this->comoAdmin();
-        $respuesta = $this->congelar(['plan_id' => $perPlan->id, 'fecha_inicio' => '2027-02-10', 'fecha_fin' => '2027-02-17'])
-            ->assertStatus(422)->assertJsonPath('success', false);
-        $this->assertStringContainsString('mora', $respuesta->json('message'));
+        $this->congelar(['plan_id' => $perPlan->id, 'fecha_inicio' => '2027-02-10', 'fecha_fin' => '2027-02-17'])
+            ->assertStatus(422)->assertJsonPath('success', false)
+            ->assertJsonPath('message', 'El plan seleccionado ya no está activo.');
+
+        // Segunda barrera: aunque el plan estuviera activo, la mora impide congelar.
+        $this->assertStringContainsString('mora', app(SuscripcionService::class)->motivoNoCongelable($suscripcion->fresh()));
 
         // Nada se movió ni quedó registrado.
         $cobro = SuscripcionCobro::where('suscripcion_id', $suscripcion->id)->where('numero_ciclo', 2)->firstOrFail();
         $this->assertSame(0, CongelacionPlanes::count());
         $this->assertSame('2027-02-10', $suscripcion->fresh()->proximo_cobro->toDateString());
         $this->assertSame('2027-02-10', Carbon::parse($perPlan->fresh()->fecha_fin)->toDateString());
-        $this->assertSame('2027-02-11', $cobro->proximo_intento->toDateString(), 'el reintento sigue en su fecha');
+        $this->assertSame('2027-02-13', $cobro->proximo_intento->toDateString(), 'el reintento sigue en su fecha');
 
-        // Cuando el reintento pasa, vuelve a poderse congelar.
-        Carbon::setTestNow(Carbon::parse('2027-02-11 06:00:00', 'America/Bogota'));
+        // Cuando el reintento pasa, el plan se reactiva y vuelve a poderse congelar.
+        Carbon::setTestNow(Carbon::parse('2027-02-13 06:00:00', 'America/Bogota'));
         $this->artisan('suscripciones:cobrar');
         $this->assertSame(Suscripcion::ESTADO_ACTIVA, $suscripcion->fresh()->estado);
 
         $this->comoAdmin();
-        $this->congelar(['plan_id' => $this->perPlan($suscripcion)->id, 'fecha_inicio' => '2027-02-12', 'fecha_fin' => '2027-02-19'])
+        $this->congelar(['plan_id' => $this->perPlan($suscripcion)->id, 'fecha_inicio' => '2027-02-14', 'fecha_fin' => '2027-02-21'])
             ->assertOk()->assertJsonPath('congelados', 1);
         $this->assertSame('2027-03-17', $suscripcion->fresh()->proximo_cobro->toDateString());
     }
@@ -222,22 +227,23 @@ class CongelacionPlanesTest extends TestCase
 
         // 2. Débito al día (próximo cobro el 10 de marzo tras pagar febrero).
         $alDia = $this->contratar('1090000011');
-        // 3. Débito que quedará en mora.
+        // 3. Débito que quedará en mora (plan suspendido).
         $enMora = $this->contratar('1090000012');
+        $planEnMora = $this->perPlan($enMora);
 
         $this->p2pColaCobros = ['APPROVED', 'REJECTED'];
         Carbon::setTestNow(Carbon::parse('2027-02-10 06:00:00', 'America/Bogota'));
         $this->artisan('suscripciones:cobrar');
         $this->assertSame(Suscripcion::ESTADO_ACTIVA, $alDia->fresh()->estado);
         $this->assertSame(Suscripcion::ESTADO_EN_MORA, $enMora->fresh()->estado);
-        $planEnMora = $this->perPlan($enMora);
+        $this->assertEquals(0, $planEnMora->fresh()->estado);
 
         $this->comoAdmin();
         $respuesta = $this->congelar(['tipo' => 'M', 'plan_id' => null, 'fecha_inicio' => '2027-02-10', 'fecha_fin' => '2027-02-20', 'diferencia' => 1])
             ->assertOk()->assertJsonPath('success', true)->assertJsonPath('dias', 10)->assertJsonPath('congelados', 2);
 
-        $respuesta->assertJsonCount(1, 'omitidos')->assertJsonPath('omitidos.0.documento', '1090000012');
-        $this->assertStringContainsString('No se congelaron 1 planes', $respuesta->json('message'));
+        // El plan en mora ya no está activo: la masiva ni lo considera.
+        $respuesta->assertJsonCount(0, 'omitidos');
 
         // Plan normal: +10 días (05-feb + 30 días = 07-mar → 17-mar).
         $this->assertSame('2027-03-17', Carbon::parse($planNormal->fresh()->fecha_fin)->toDateString());

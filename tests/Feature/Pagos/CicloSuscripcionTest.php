@@ -134,48 +134,65 @@ class CicloSuscripcionTest extends TestCase
         $this->assertSame('2027-04-30', $suscripcion->fresh()->proximo_cobro->toDateString());
     }
 
-    public function test_tres_cobros_rechazados_dan_de_baja_el_plan_y_el_token_con_acceso_durante_los_reintentos(): void
+    public function test_el_primer_rechazo_suspende_el_plan_y_tras_tres_intentos_queda_en_mora_con_la_tarjeta_inscrita(): void
     {
         $suscripcion = $this->contratar($this->planDebito());
         $periodo = PerPLanes::where('suscripcion_id', $suscripcion->id)->first();
         $this->p2pColaCobros = ['REJECTED', 'REJECTED', 'REJECTED'];
 
-        // Intento 1 (día del cobro).
+        // Intento 1 (día del cobro): el plan se suspende de inmediato.
         $this->irA('2027-02-28');
         $this->artisan('suscripciones:cobrar');
         $this->artisan('control:diario');
         $cobro = SuscripcionCobro::where('concepto', 'mensualidad')->where('numero_ciclo', 2)->firstOrFail();
         $this->assertSame(1, $cobro->intentos);
         $this->assertSame('programado', $cobro->estado);
-        $this->assertSame('2027-03-01', $cobro->proximo_intento->toDateString());
+        $this->assertSame('2027-03-03', $cobro->proximo_intento->toDateString(), 'el reintento es a los 3 días');
         // Motivo en palabras para el panel y para el correo al cliente.
         $this->assertSame('Fondos o cupo insuficiente en la tarjeta', $cobro->mensaje);
         Mail::assertQueued(\App\Mail\Notificaciones::class, function ($correo) {
-            return strpos((string) $correo->detalleCorreo['mensaje'], 'Motivo: Fondos o cupo insuficiente en la tarjeta.') !== false;
+            $mensaje = (string) $correo->detalleCorreo['mensaje'];
+
+            return strpos($mensaje, 'Motivo: Fondos o cupo insuficiente en la tarjeta.') !== false
+                && strpos($mensaje, 'Tu plan queda suspendido') !== false
+                && strpos($mensaje, 'Volveremos a intentarlo el 2027-03-03') !== false;
         });
         $this->assertSame(Suscripcion::ESTADO_EN_MORA, $suscripcion->fresh()->estado);
-        $this->assertEquals(1, $periodo->fresh()->estado);
+        $this->assertEquals(0, $periodo->fresh()->estado, 'sin pago no hay acceso desde el primer rechazo');
+        $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado, 'la tarjeta sigue inscrita');
+        $this->assertTrue(PagoAuditoria::where('entidad_tipo', 'suscripcion')->where('evento', 'plan_suspendido')->exists());
 
-        // Intento 2: el plan ya pasó su fecha de fin pero sigue con acceso.
-        $this->irA('2027-03-01');
+        // Entre un intento y otro no se cobra.
+        foreach (['2027-03-01', '2027-03-02'] as $dia) {
+            $this->irA($dia);
+            $this->artisan('suscripciones:cobrar');
+        }
+        $this->assertCount(2, $this->p2pCobros);
+
+        // Intento 2, a los 3 días.
+        $this->irA('2027-03-03');
         $this->artisan('suscripciones:cobrar');
-        $this->artisan('control:diario');
         $this->assertSame(2, $cobro->fresh()->intentos);
-        $this->assertEquals(1, $periodo->fresh()->estado, 'control:diario no expira un plan en reintentos');
-        $this->assertSame(0, $this->p2pInvalidaciones);
+        $this->assertSame('2027-03-06', $cobro->fresh()->proximo_intento->toDateString());
 
-        // Intento 3: baja definitiva.
-        $this->irA('2027-03-02');
+        // Intento 3: se agotan los cobros automáticos, pero no hay baja.
+        $this->irA('2027-03-06');
         $this->artisan('suscripciones:cobrar');
 
         $suscripcion->refresh();
-        $this->assertSame('fallido', $cobro->fresh()->estado);
-        $this->assertSame(Suscripcion::ESTADO_CANCELADA, $suscripcion->estado);
-        $this->assertSame(Suscripcion::BAJA_MORA, $suscripcion->motivo_baja);
-        $this->assertNull($suscripcion->proximo_cobro);
+        $cobro->refresh();
+        $this->assertSame('fallido', $cobro->estado);
+        $this->assertSame(3, $cobro->intentos);
+        $this->assertNull($cobro->proximo_intento);
+        $this->assertSame(Suscripcion::ESTADO_EN_MORA, $suscripcion->estado, 'queda suspendida, no cancelada');
+        $this->assertNull($suscripcion->motivo_baja);
+        $this->assertSame('2027-02-28', $suscripcion->proximo_cobro->toDateString());
         $this->assertEquals(0, $periodo->fresh()->estado);
-        $this->assertSame(TokenPago::ESTADO_INVALIDADO, TokenPago::firstOrFail()->estado);
-        $this->assertSame(1, $this->p2pInvalidaciones);
+        $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado, 'un rechazo nunca elimina la tarjeta');
+        $this->assertSame(0, $this->p2pInvalidaciones);
+        Mail::assertQueued(\App\Mail\Notificaciones::class, function ($correo) {
+            return strpos((string) $correo->detalleCorreo['mensaje'], 'Ya no haremos más intentos automáticos') !== false;
+        });
 
         // Tres intentos, tres referencias distintas, todo auditado.
         $intentos = TransaccionPago::where('suscripcion_cobro_id', $cobro->id)->orderBy('id')->get();
@@ -183,20 +200,25 @@ class CicloSuscripcionTest extends TestCase
         $this->assertCount(3, $intentos->pluck('referencia')->unique());
         $this->assertSame(['rechazado', 'rechazado', 'rechazado'], $intentos->pluck('estado')->all());
         $this->assertSame(2, PagoAuditoria::where('entidad_tipo', 'cobro')->where('evento', 'rechazado_reintento')->count());
-        $this->assertTrue(PagoAuditoria::where('entidad_tipo', 'suscripcion')->where('evento', 'baja')->exists());
-        $this->assertTrue(PagoAuditoria::where('entidad_tipo', 'token')->where('evento', 'invalidado')->exists());
+        $this->assertSame(1, PagoAuditoria::where('entidad_tipo', 'cobro')->where('evento', 'fallido')->count());
+        $this->assertFalse(PagoAuditoria::where('entidad_tipo', 'suscripcion')->where('evento', 'baja')->exists());
+        $this->assertFalse(PagoAuditoria::where('entidad_tipo', 'token')->where('evento', 'invalidado')->exists());
 
-        // No hay más cobros después de la baja.
-        $this->irA('2027-03-03');
-        $this->artisan('suscripciones:cobrar');
+        // El cron no vuelve a cobrar por su cuenta, ni control:diario cambia nada.
+        foreach (['2027-03-09', '2027-03-12', '2027-04-06'] as $dia) {
+            $this->irA($dia);
+            $this->artisan('suscripciones:cobrar');
+            $this->artisan('control:diario');
+        }
         $this->assertCount(4, $this->p2pCobros);
+        $this->assertSame(Suscripcion::ESTADO_EN_MORA, $suscripcion->fresh()->estado);
 
-        // Y el cliente puede volver a comprar.
+        // Mientras siga en mora el cliente no puede comprar otro plan.
         $persona = Persona::findOrFail($suscripcion->persona_id);
-        $this->postJson('/api/checkout/cliente', ['documento' => $persona->documento])->assertJsonPath('data.puede_comprar', true);
+        $this->postJson('/api/checkout/cliente', ['documento' => $persona->documento])->assertJsonPath('data.puede_comprar', false);
     }
 
-    public function test_un_reintento_aprobado_pone_al_dia_la_suscripcion(): void
+    public function test_un_reintento_aprobado_reactiva_el_plan_y_conserva_el_periodo_original(): void
     {
         $suscripcion = $this->contratar($this->planDebito());
         $this->p2pColaCobros = ['REJECTED', 'APPROVED'];
@@ -204,16 +226,141 @@ class CicloSuscripcionTest extends TestCase
         $this->irA('2027-02-28');
         $this->artisan('suscripciones:cobrar');
         $this->assertSame(Suscripcion::ESTADO_EN_MORA, $suscripcion->fresh()->estado);
+        $this->assertSame(0, PerPLanes::where('suscripcion_id', $suscripcion->id)->where('estado', 1)->count());
 
-        $this->irA('2027-03-01');
+        $this->irA('2027-03-03');
         $this->artisan('suscripciones:cobrar');
 
         $suscripcion->refresh();
         $this->assertSame(Suscripcion::ESTADO_ACTIVA, $suscripcion->estado);
         $this->assertSame(2, $suscripcion->ciclo_actual);
-        // El periodo conserva su fecha original aunque se haya pagado un día después.
+        // El periodo conserva su fecha original aunque se haya pagado 3 días después.
         $this->assertSame('2027-03-31', $suscripcion->proximo_cobro->toDateString());
-        $this->assertSame(1, PerPLanes::where('suscripcion_id', $suscripcion->id)->where('estado', 1)->count());
+        $this->assertSame(31, $suscripcion->dia_cobro);
+
+        $activo = PerPLanes::where('suscripcion_id', $suscripcion->id)->where('estado', 1)->get();
+        $this->assertCount(1, $activo, 'el plan vuelve a estar activo');
+        $this->assertSame('2027-02-28', (string) $activo[0]->fecha_inicio);
+        $this->assertSame('2027-03-31', (string) $activo[0]->fecha_fin);
+        $this->assertSame('tarjeta', SuscripcionCobro::where('concepto', 'mensualidad')->where('numero_ciclo', 2)->value('medio_pago'));
+    }
+
+    public function test_un_pago_recibido_cuando_el_mes_ya_paso_reinicia_el_periodo_el_dia_del_pago(): void
+    {
+        $suscripcion = $this->contratar($this->planDebito());
+        $this->p2pColaCobros = ['REJECTED', 'REJECTED', 'REJECTED'];
+
+        foreach (['2027-02-28', '2027-03-03', '2027-03-06'] as $dia) {
+            $this->irA($dia);
+            $this->artisan('suscripciones:cobrar');
+        }
+
+        $cobro = SuscripcionCobro::where('concepto', 'mensualidad')->where('numero_ciclo', 2)->firstOrFail();
+        $this->assertSame('fallido', $cobro->estado);
+
+        // Vuelve mes y medio después y paga en la sede: el periodo original
+        // (28-feb a 31-mar) ya pasó completo.
+        $this->irA('2027-04-15');
+        app(SuscripcionService::class)->registrarPagoManual($cobro, 'efectivo', 'R-77', null, null);
+
+        $suscripcion->refresh();
+        $cobro->refresh();
+        $this->assertSame('aprobado', $cobro->estado);
+        $this->assertSame('efectivo', $cobro->medio_pago);
+        $this->assertSame('R-77', $cobro->pago_referencia);
+        $this->assertNull($cobro->transaccion_id);
+        $this->assertCount(4, $this->p2pCobros, 'no se hizo ningún cargo a la tarjeta');
+
+        $this->assertSame(Suscripcion::ESTADO_ACTIVA, $suscripcion->estado);
+        $this->assertSame(2, $suscripcion->ciclo_actual);
+        $this->assertSame(15, $suscripcion->dia_cobro, 'el día de cobro pasa al día del pago');
+        $this->assertSame('2027-05-15', $suscripcion->proximo_cobro->toDateString());
+
+        $activo = PerPLanes::where('suscripcion_id', $suscripcion->id)->where('estado', 1)->firstOrFail();
+        $this->assertSame('2027-04-15', (string) $activo->fecha_inicio);
+        $this->assertSame('2027-05-15', (string) $activo->fecha_fin);
+        $this->assertTrue(PagoAuditoria::where('entidad_tipo', 'cobro')->where('evento', 'periodo_reiniciado')->exists());
+        $this->assertTrue(PagoAuditoria::where('entidad_tipo', 'cobro')->where('evento', 'pago_manual')->exists());
+
+        // La siguiente cuota se cobra sola a la tarjeta, que nunca se eliminó.
+        $siguiente = SuscripcionCobro::where('concepto', 'mensualidad')->where('numero_ciclo', 3)->firstOrFail();
+        $this->assertSame('2027-05-15', $siguiente->fecha_programada->toDateString());
+        $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado);
+
+        // No se cobra de inmediato la cuota siguiente.
+        $this->irA('2027-04-16');
+        $this->artisan('suscripciones:cobrar');
+        $this->assertCount(4, $this->p2pCobros);
+
+        $this->irA('2027-05-15');
+        $this->artisan('suscripciones:cobrar');
+        $this->assertCount(5, $this->p2pCobros);
+        $this->assertSame(3, $suscripcion->fresh()->ciclo_actual);
+    }
+
+    public function test_cancelar_sin_preaviso_un_debito_en_mora_anula_la_deuda_y_termina(): void
+    {
+        $servicio = app(SuscripcionService::class);
+        $suscripcion = $this->contratar($this->planDebito());
+        $this->p2pColaCobros = ['REJECTED'];
+
+        $this->irA('2027-02-28');
+        $this->artisan('suscripciones:cobrar');
+        $this->assertSame(Suscripcion::ESTADO_EN_MORA, $suscripcion->fresh()->estado);
+
+        $this->irA('2027-03-01');
+        $servicio->cancelar($suscripcion->fresh(), true, 'No va a continuar');
+
+        $suscripcion->refresh();
+        $this->assertSame(Suscripcion::ESTADO_CANCELACION_PROGRAMADA, $suscripcion->estado);
+        $this->assertNull($suscripcion->proximo_cobro);
+        $this->assertSame('cancelado', SuscripcionCobro::where('concepto', 'mensualidad')->where('numero_ciclo', 2)->value('estado'));
+        // El débito terminó: ahí sí se elimina la tarjeta.
+        $this->assertSame(TokenPago::ESTADO_INVALIDADO, TokenPago::firstOrFail()->estado);
+
+        // No se reintenta el cobro anulado y al día siguiente queda cancelada.
+        $this->irA('2027-03-03');
+        $this->artisan('suscripciones:cobrar');
+        $this->assertCount(2, $this->p2pCobros);
+        $this->assertSame(Suscripcion::ESTADO_CANCELADA, $suscripcion->fresh()->estado);
+    }
+
+    public function test_cancelacion_con_preaviso_en_mora_se_cierra_en_la_fecha_efectiva_si_no_paga(): void
+    {
+        $servicio = app(SuscripcionService::class);
+        $suscripcion = $this->contratar($this->planDebito(['preaviso_cancelacion_dias' => 30]));
+        $this->p2pColaCobros = ['REJECTED', 'REJECTED', 'REJECTED'];
+
+        foreach (['2027-02-28', '2027-03-03', '2027-03-06'] as $dia) {
+            $this->irA($dia);
+            $this->artisan('suscripciones:cobrar');
+        }
+
+        // Pide cancelar el 7 de marzo: efectiva el 6 de abril. La mensualidad vencida sigue debiéndose.
+        $this->irA('2027-03-07');
+        $evaluacion = $servicio->cancelar($suscripcion->fresh(), false, 'Se retira');
+        $this->assertSame('2027-04-06', $evaluacion['fecha_efectiva']->toDateString());
+
+        $cobro = SuscripcionCobro::where('concepto', 'mensualidad')->where('numero_ciclo', 2)->firstOrFail();
+        $this->assertSame('fallido', $cobro->estado, 'todavía se puede cobrar o recibir');
+        $this->assertNotNull($suscripcion->fresh()->proximo_cobro);
+        $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado);
+
+        // Antes de la fecha efectiva sigue abierta.
+        $this->irA('2027-04-05');
+        $this->artisan('suscripciones:cobrar');
+        $this->assertSame(Suscripcion::ESTADO_CANCELACION_PROGRAMADA, $suscripcion->fresh()->estado);
+
+        // Llega la fecha efectiva sin pago: se cierra y se elimina la tarjeta.
+        $this->irA('2027-04-06');
+        $this->artisan('suscripciones:cobrar');
+
+        $suscripcion->refresh();
+        $this->assertSame(Suscripcion::ESTADO_CANCELADA, $suscripcion->estado);
+        $this->assertNull($suscripcion->proximo_cobro);
+        $this->assertSame('cancelado', $cobro->fresh()->estado);
+        $this->assertSame(TokenPago::ESTADO_INVALIDADO, TokenPago::firstOrFail()->estado);
+        $this->assertCount(4, $this->p2pCobros, 'no hubo más cobros automáticos');
     }
 
     public function test_al_cobrar_el_ultimo_mes_se_da_de_baja_el_token_y_luego_finaliza(): void
@@ -267,7 +414,8 @@ class CicloSuscripcionTest extends TestCase
         $suscripcion = $this->contratar($plan);
         $this->p2pColaCobros = ['REJECTED', 'REJECTED', 'REJECTED'];
 
-        foreach (['2027-02-05', '2027-02-06', '2027-02-07'] as $dia) {
+        // Un intento cada 3 días.
+        foreach (['2027-02-05', '2027-02-08', '2027-02-11'] as $dia) {
             $this->irA($dia);
             $this->artisan('suscripciones:cobrar');
         }
@@ -276,7 +424,7 @@ class CicloSuscripcionTest extends TestCase
         $this->assertSame('fallido', $seguro->estado);
         $this->assertSame(3, $seguro->intentos);
         $this->assertSame(Suscripcion::ESTADO_ACTIVA, $suscripcion->fresh()->estado);
-        $this->assertEquals(1, PerPLanes::where('suscripcion_id', $suscripcion->id)->value('estado'));
+        $this->assertEquals(1, PerPLanes::where('suscripcion_id', $suscripcion->id)->value('estado'), 'el seguro no suspende el plan');
         $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado, 'el token sigue para las mensualidades');
         $this->assertSame(0, Seguro::count());
 
@@ -284,6 +432,12 @@ class CicloSuscripcionTest extends TestCase
         $this->irA('2027-02-28');
         $this->artisan('suscripciones:cobrar');
         $this->assertSame(2, $suscripcion->fresh()->ciclo_actual);
+
+        // El seguro que quedó pendiente se puede recibir en la sede.
+        app(SuscripcionService::class)->registrarPagoManual($seguro, 'transferencia', null, 'Nequi', null);
+        $this->assertSame('aprobado', $seguro->fresh()->estado);
+        $this->assertSame(1, Seguro::count());
+        $this->assertSame(59000, (int) Seguro::firstOrFail()->valor);
     }
 
     public function test_cancelacion_con_preaviso_cobra_lo_que_cae_antes_de_la_fecha_efectiva(): void
@@ -375,6 +529,25 @@ class CicloSuscripcionTest extends TestCase
         $this->assertSame(0, Suscripcion::count());
         $this->assertSame(0, TokenPago::count());
         $this->assertCount(0, $this->p2pCobros, 'el pago único no usa cobro con token');
+    }
+
+    public function test_pago_unico_solo_puede_empezar_entre_hoy_y_un_mes_despues(): void
+    {
+        config(['pagos.tipos_web' => ['suscripcion', 'prepago']]);
+        $plan = $this->crearPlan(['tipo_plan' => Plan::TIPO_PREPAGO, 'numero_clases' => 12, 'numero_dias' => 30, 'valor' => 140000]);
+        $this->crearPersona(['documento' => '1095000333']);
+
+        $comprar = function (string $fechaInicio) use ($plan) {
+            return $this->postJson('/api/checkout/ordenes', [
+                'plan_id' => $plan->id, 'documento' => '1095000333', 'fecha_inicio' => $fechaInicio,
+                'acepta_terminos' => true, 'acepta_tratamiento_datos' => true,
+            ], ['Idempotency-Key' => Str::random(32)]);
+        };
+
+        // Hoy es 31 de enero: un mes después es 28 de febrero (sin desbordar a marzo).
+        $comprar('2027-03-01')->assertStatus(422)->assertJsonValidationErrors(['fecha_inicio']);
+        $comprar('2027-01-30')->assertStatus(422)->assertJsonValidationErrors(['fecha_inicio']);
+        $comprar('2027-02-28')->assertStatus(201);
     }
 
     public function test_pago_aprobado_por_menos_valor_o_con_plan_ya_activo_se_reversa_y_queda_en_revision(): void

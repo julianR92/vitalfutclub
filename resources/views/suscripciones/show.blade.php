@@ -18,6 +18,17 @@
             'sesion_pago' => 'Pago en pasarela', 'sesion_token' => 'Inscripción de tarjeta',
             'collect' => 'Cobro con tarjeta inscrita', 'invalidate' => 'Baja de tarjeta', 'reverse' => 'Reverso',
         ];
+        $nombreEstadoCobro = [
+            'programado' => 'programado', 'en_proceso' => 'en proceso', 'aprobado' => 'pagado',
+            'fallido' => 'sin pagar · reintentos agotados', 'cancelado' => 'anulado',
+        ];
+        $nombreCobro = function ($cobro) {
+            return ucfirst($cobro->concepto).' '.$cobro->numero_ciclo;
+        };
+        // Mensualidad rechazada que sigue sin pagar: el plan está suspendido.
+        $enMora = $cobros->first(function ($cobro) {
+            return $cobro->esMensualidad() && $cobro->estaPendiente() && $cobro->intentos > 0;
+        });
     @endphp
 
     <div class="py-10">
@@ -33,7 +44,24 @@
                             <a href="{{ route('suscripciones.index') }}" class="bg-gray-500 hover:bg-gray-700 text-white hover:text-white px-4 py-2 rounded inline-flex items-center">
                                 <i class="fas fa-arrow-left mr-2"></i>Volver
                             </a>
+                            <a href="{{ route('suscripciones.auditoria', ['suscripcion' => $suscripcion->id, 'origen' => 'todos']) }}" class="bg-gray-500 hover:bg-gray-700 text-white hover:text-white px-4 py-2 rounded inline-flex items-center">
+                                <i class="fas fa-clipboard-list mr-2"></i>Auditoría completa
+                            </a>
                         </div>
+
+                        @if($enMora && $suscripcion->esVigente())
+                            <div class="bg-yellow-100 text-yellow-800 px-4 py-2 rounded mb-4">
+                                <b>Plan suspendido por falta de pago.</b>
+                                La {{ mb_strtolower($nombreCobro($enMora)) }} del {{ $enMora->fecha_programada->toDateString() }} fue rechazada
+                                {{ $enMora->intentos }} {{ $enMora->intentos === 1 ? 'vez' : 'veces' }} y el cliente no puede ingresar a clases.
+                                @if($enMora->proximo_intento)
+                                    Próximo intento automático: <b>{{ $enMora->proximo_intento->toDateString() }}</b>.
+                                @else
+                                    Ya no hay intentos automáticos: cóbrala desde aquí, recibe el pago en sede o cancela el débito.
+                                @endif
+                                La tarjeta sigue inscrita.
+                            </div>
+                        @endif
 
                         @if(session('success'))
                             <div class="bg-green-100 text-green-800 px-4 py-2 rounded mb-4">{{ session('success') }}</div>
@@ -125,6 +153,104 @@
                             </div>
                         </div>
 
+                        @if($cobrables->isNotEmpty() || $descontable)
+                            <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
+                                @if($cobrables->isNotEmpty())
+                                    <div class="border border-gray-200 rounded-lg p-4 text-sm">
+                                        <h3 class="text-base font-semibold text-gray-800 mb-2">Recibir pago por otro medio</h3>
+                                        <p class="text-xs text-gray-500 mb-2">
+                                            Para cuando el cliente paga en la sede (efectivo, transferencia, datáfono). El cobro queda pagado
+                                            <b>sin hacer ningún cargo a la tarjeta</b>, el plan se activa y se pasa a la siguiente cuota.
+                                        </p>
+                                        <form method="POST" action="{{ route('suscripciones.pagos-en-sede', $suscripcion) }}" class="space-y-3" id="form-pago-sede">
+                                            @csrf
+                                            <div>
+                                                <label for="pago_cobro_id" class="block text-sm font-medium text-gray-700 mb-2">Cobro que se paga *</label>
+                                                <select name="cobro_id" id="pago_cobro_id" required class="w-full px-3 py-2 border border-gray-300 rounded-md">
+                                                    @foreach($cobrables as $cobro)
+                                                        <option value="{{ $cobro->id }}" data-nombre="{{ $nombreCobro($cobro) }}" data-concepto="{{ $cobro->concepto }}" data-monto="{{ $cobro->monto }}"
+                                                                {{ (int) old('cobro_id') === $cobro->id ? 'selected' : '' }}>
+                                                            {{ $nombreCobro($cobro) }} — {{ $pesos($cobro->monto) }} (del {{ $cobro->fecha_programada->toDateString() }})
+                                                        </option>
+                                                    @endforeach
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label for="pago_medio" class="block text-sm font-medium text-gray-700 mb-2">Medio de pago *</label>
+                                                <select name="medio" id="pago_medio" required class="w-full px-3 py-2 border border-gray-300 rounded-md">
+                                                    @foreach($medios as $clave => $nombre)
+                                                        <option value="{{ $clave }}" {{ old('medio') === $clave ? 'selected' : '' }}>{{ $nombre }}</option>
+                                                    @endforeach
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label for="pago_referencia" class="block text-sm font-medium text-gray-700 mb-2">N.º de recibo o comprobante</label>
+                                                <input type="text" name="referencia" id="pago_referencia" maxlength="60"
+                                                       class="w-full px-3 py-2 border border-gray-300 rounded-md" value="{{ old('referencia') }}">
+                                            </div>
+                                            <div>
+                                                <label for="pago_observacion" class="block text-sm font-medium text-gray-700 mb-2">Observación</label>
+                                                <input type="text" name="observacion" id="pago_observacion" maxlength="255"
+                                                       class="w-full px-3 py-2 border border-gray-300 rounded-md" value="{{ old('observacion') }}">
+                                            </div>
+                                            <button type="submit" class="bg-black hover:bg-gray-700 text-white px-4 py-2 rounded">
+                                                <i class="fas fa-hand-holding-usd mr-2"></i>Registrar pago recibido
+                                            </button>
+                                        </form>
+                                    </div>
+                                @endif
+
+                                @if($descontable)
+                                    <div class="border border-gray-200 rounded-lg p-4 text-sm">
+                                        <h3 class="text-base font-semibold text-gray-800 mb-2">Descuento a la mensualidad pendiente</h3>
+                                        <p class="mb-2">
+                                            <b>{{ $nombreCobro($descontable) }}</b> del {{ $descontable->fecha_programada->toDateString() }}:
+                                            @if($descontable->tieneDescuento())
+                                                <span class="text-gray-500" style="text-decoration: line-through;">{{ $pesos($descontable->monto_original) }}</span>
+                                                <b>{{ $pesos($descontable->monto) }}</b>
+                                                <span class="text-green-700">(descuento de {{ $pesos($descontable->monto_original - $descontable->monto) }})</span>
+                                            @else
+                                                <b>{{ $pesos($descontable->monto) }}</b>
+                                            @endif
+                                        </p>
+                                        <p class="text-xs text-gray-500 mb-2">
+                                            Solo cambia este cobro; el mes siguiente vuelve a su tarifa. Queda registrado quién lo aplicó y el motivo, y se avisa al cliente por correo.
+                                        </p>
+                                        <form method="POST" action="{{ route('suscripciones.cobros.descuento', $descontable) }}" class="space-y-3" id="form-descuento"
+                                              data-original="{{ $descontable->valorSinDescuento() }}" data-actual="{{ $descontable->monto }}"
+                                              data-minimo="{{ $cobroMinimo }}" data-nombre="{{ $nombreCobro($descontable) }}">
+                                            @csrf
+                                            <div>
+                                                <label for="descuento_tipo" class="block text-sm font-medium text-gray-700 mb-2">Tipo de descuento *</label>
+                                                <select name="tipo" id="descuento_tipo" required class="w-full px-3 py-2 border border-gray-300 rounded-md">
+                                                    <option value="porcentaje" {{ old('tipo') === 'porcentaje' ? 'selected' : '' }}>Porcentaje (%)</option>
+                                                    <option value="valor" {{ old('tipo') === 'valor' ? 'selected' : '' }}>Valor en pesos ($)</option>
+                                                    @if($descontable->tieneDescuento())
+                                                        <option value="quitar" {{ old('tipo') === 'quitar' ? 'selected' : '' }}>Quitar el descuento</option>
+                                                    @endif
+                                                </select>
+                                            </div>
+                                            <div>
+                                                {{-- En pesos se muestra como "$ 10.000" y así llega al servidor, que lo convierte a entero. --}}
+                                                <label for="descuento_cantidad" id="descuento_cantidad_etiqueta" class="block text-sm font-medium text-gray-700 mb-2">Descuento</label>
+                                                <input type="text" name="cantidad" id="descuento_cantidad" inputmode="numeric" autocomplete="off"
+                                                       class="w-full px-3 py-2 border border-gray-300 rounded-md" value="{{ old('cantidad') }}">
+                                                <p class="text-xs text-gray-500" id="descuento_vista_previa"></p>
+                                            </div>
+                                            <div>
+                                                <label for="descuento_motivo" class="block text-sm font-medium text-gray-700 mb-2">Motivo (promoción, convenio…)</label>
+                                                <input type="text" name="motivo" id="descuento_motivo" maxlength="255"
+                                                       class="w-full px-3 py-2 border border-gray-300 rounded-md" value="{{ old('motivo') }}">
+                                            </div>
+                                            <button type="submit" class="bg-black hover:bg-gray-700 text-white px-4 py-2 rounded">
+                                                <i class="fas fa-tag mr-2"></i>Aplicar descuento
+                                            </button>
+                                        </form>
+                                    </div>
+                                @endif
+                            </div>
+                        @endif
+
                         <h3 class="text-base font-semibold text-gray-800 mb-2">Cobros</h3>
                         <div class="overflow-x-auto mb-6">
                             <table class="w-full text-sm">
@@ -136,8 +262,9 @@
                                         <th class="px-3 py-2">Programado</th>
                                         <th class="px-3 py-2">Estado</th>
                                         <th class="px-3 py-2">Intentos</th>
+                                        {{-- Antes de "Detalle" (la columna más ancha) para que el botón no quede fuera de pantalla. --}}
+                                        <th class="px-3 py-2">Cobrar con tarjeta</th>
                                         <th class="px-3 py-2">Detalle</th>
-                                        <th class="px-3 py-2"></th>
                                     </tr>
                                 </thead>
                                 <tbody class="divide-y">
@@ -145,26 +272,51 @@
                                         <tr>
                                             <td class="px-3 py-2">{{ ucfirst($cobro->concepto) }} {{ $cobro->numero_ciclo }}</td>
                                             <td class="px-3 py-2 whitespace-nowrap">{{ optional($cobro->periodo_desde)->toDateString() }} → {{ optional($cobro->periodo_hasta)->toDateString() }}</td>
-                                            <td class="px-3 py-2">{{ $pesos($cobro->monto) }}</td>
+                                            <td class="px-3 py-2 whitespace-nowrap">
+                                                @if($cobro->tieneDescuento())
+                                                    <span class="text-gray-500" style="text-decoration: line-through;">{{ $pesos($cobro->monto_original) }}</span>
+                                                    <b>{{ $pesos($cobro->monto) }}</b>
+                                                @else
+                                                    {{ $pesos($cobro->monto) }}
+                                                @endif
+                                            </td>
                                             <td class="px-3 py-2 whitespace-nowrap">
                                                 {{ $cobro->fecha_programada->toDateString() }}
                                                 @if($cobro->proximo_intento)<br><span class="text-xs text-gray-500">Reintento: {{ $cobro->proximo_intento->toDateString() }}</span>@endif
                                             </td>
-                                            <td class="px-3 py-2"><span class="px-2 py-1 rounded text-xs {{ $colorCobro[$cobro->estado] ?? '' }}">{{ str_replace('_', ' ', $cobro->estado) }}</span></td>
+                                            <td class="px-3 py-2"><span class="px-2 py-1 rounded text-xs {{ $colorCobro[$cobro->estado] ?? '' }}">{{ $nombreEstadoCobro[$cobro->estado] ?? $cobro->estado }}</span></td>
                                             <td class="px-3 py-2">{{ $cobro->intentos }}</td>
-                                            <td class="px-3 py-2 text-xs">{{ $cobro->mensaje }}</td>
-                                            <td class="px-3 py-2 text-right">
-                                                @if($cobro->estado === 'programado' && ! $cobro->fecha_programada->isFuture())
-                                                    <form method="POST" action="{{ route('suscripciones.cobros.reintentar', $cobro) }}" data-cobrar-ahora
-                                                          data-concepto="{{ $cobro->concepto }}" data-numero="{{ $cobro->numero_ciclo }}"
-                                                          data-monto="{{ $cobro->monto }}" data-intentos="{{ $cobro->intentos }}">
-                                                        @csrf
-                                                        {{-- El envío lo intercepta la confirmación (script al final de la vista). --}}
-                                                        <button type="submit" title="Cobrar con la tarjeta inscrita; pide confirmación antes de cobrar"
-                                                                class="inline-flex items-center bg-black hover:bg-gray-700 text-white text-xs font-semibold px-3 py-2 rounded shadow-sm whitespace-nowrap transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-500 disabled:opacity-50 disabled:cursor-not-allowed">
-                                                            <i class="fas fa-credit-card mr-2"></i>{{ $cobro->intentos > 0 ? 'Reintentar cobro' : 'Cobrar ahora' }}
-                                                        </button>
-                                                    </form>
+                                            <td class="px-3 py-2">
+                                                {{-- Cobro vencido y sin pagar (mensualidad, seguro o multa): se puede cobrar ya. --}}
+                                                @if($cobrables->contains('id', $cobro->id))
+                                                    @if($tarjetaActiva)
+                                                        <form method="POST" action="{{ route('suscripciones.cobros.reintentar', $cobro) }}" data-cobrar-ahora
+                                                              data-concepto="{{ $cobro->concepto }}" data-numero="{{ $cobro->numero_ciclo }}"
+                                                              data-monto="{{ $cobro->monto }}" data-intentos="{{ $cobro->intentos }}">
+                                                            @csrf
+                                                            {{-- El envío lo intercepta la confirmación (script al final de la vista). --}}
+                                                            <button type="submit" title="Cobrar con la tarjeta inscrita; pide confirmación antes de cobrar"
+                                                                    class="inline-flex items-center bg-black hover:bg-gray-700 text-white text-xs font-semibold px-3 py-2 rounded shadow-sm whitespace-nowrap transition-colors duration-150 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-500 disabled:opacity-50 disabled:cursor-not-allowed">
+                                                                <i class="fas fa-credit-card mr-2"></i>{{ $cobro->intentos > 0 ? 'Reintentar cobro' : 'Cobrar ahora' }}
+                                                            </button>
+                                                        </form>
+                                                    @else
+                                                        <span class="text-xs text-gray-500">Tarjeta no activa: recibe el pago por otro medio</span>
+                                                    @endif
+                                                @endif
+                                            </td>
+                                            <td class="px-3 py-2 text-xs">
+                                                {{ $cobro->mensaje }}
+                                                @if($cobro->estado === 'aprobado' && $cobro->medio_pago)
+                                                    <b>{{ $cobro->esPagoManual() ? 'Pago en sede:' : 'Pagado con:' }}</b> {{ $cobro->nombreMedioPago() }}
+                                                    @if($cobro->pago_referencia) · Recibo {{ $cobro->pago_referencia }} @endif
+                                                    @if($cobro->pago_observacion) · {{ $cobro->pago_observacion }} @endif
+                                                    @if($cobro->pagoRegistradoPor) · Registró {{ $cobro->pagoRegistradoPor->name }} @endif
+                                                @endif
+                                                @if($cobro->tieneDescuento())
+                                                    <br><span class="text-green-700"><b>Descuento:</b> {{ $cobro->descuento_motivo }}
+                                                        @if($cobro->descuentoPor) ({{ $cobro->descuentoPor->name }}, {{ optional($cobro->descuento_at)->format('Y-m-d') }}) @endif
+                                                    </span>
                                                 @endif
                                             </td>
                                         </tr>
@@ -213,7 +365,7 @@
                                 <thead>
                                     <tr class="bg-gray-50 text-left text-xs uppercase text-gray-600">
                                         <th class="px-3 py-2">Fecha</th>
-                                        <th class="px-3 py-2">Origen</th>
+                                        <th class="px-3 py-2">Quién</th>
                                         <th class="px-3 py-2">Sobre</th>
                                         <th class="px-3 py-2">Evento</th>
                                         <th class="px-3 py-2">Cambio</th>
@@ -224,9 +376,15 @@
                                     @forelse($auditoria as $a)
                                         <tr>
                                             <td class="px-3 py-2 whitespace-nowrap">{{ optional($a->created_at)->format('Y-m-d H:i:s') }}</td>
-                                            <td class="px-3 py-2">{{ $a->origen }}</td>
+                                            <td class="px-3 py-2">
+                                                @if($a->origen === 'admin' && $a->usuario)
+                                                    <b>{{ $a->usuario->name }}</b><br><span class="text-xs text-gray-500">panel</span>
+                                                @else
+                                                    {{ $a->origen }}
+                                                @endif
+                                            </td>
                                             <td class="px-3 py-2">{{ $a->entidad_tipo }} #{{ $a->entidad_id }}</td>
-                                            <td class="px-3 py-2">{{ str_replace('_', ' ', $a->evento) }}</td>
+                                            <td class="px-3 py-2">{{ $eventos[$a->evento] ?? str_replace('_', ' ', $a->evento) }}</td>
                                             <td class="px-3 py-2 text-xs">{{ $a->estado_anterior }}{{ $a->estado_nuevo ? ' → '.$a->estado_nuevo : '' }}</td>
                                             <td class="px-3 py-2 text-xs">
                                                 @foreach((array) $a->detalle as $clave => $valor)
@@ -250,13 +408,15 @@
     @if($cancelable)
         @php
             $mensualidadPendiente = $cobros->first(function ($cobro) {
-                return $cobro->concepto === 'mensualidad' && $cobro->estado === 'programado';
+                return $cobro->esMensualidad() && $cobro->estaPendiente();
             });
 
             $datosCancelacion = [
                 'cliente' => optional($suscripcion->persona)->nombre_completo,
                 'plan' => optional($suscripcion->plan)->nombre_plan,
                 'tarjeta' => $suscripcion->token ? $suscripcion->token->descripcion : null,
+                // Mensualidad rechazada sin pagar: el plan ya está suspendido.
+                'enMora' => (bool) $enMora,
                 'finPeriodo' => $suscripcion->proximo_cobro ? $suscripcion->proximo_cobro->toDateString() : optional($suscripcion->fecha_fin)->toDateString(),
                 'pendiente' => $mensualidadPendiente ? [
                     'fecha' => $mensualidadPendiente->fecha_programada->toDateString(),
@@ -298,14 +458,20 @@
                         lista.push('No se devuelve dinero del periodo ya pagado.');
                     } else if (modo === 'sin_preaviso') {
                         lista.push('No se cobra ninguna mensualidad más.');
-                        lista.push('El cliente sigue entrenando hasta el ' + (datos.finPeriodo || 'fin del periodo pagado') + '.');
+                        if (datos.enMora) {
+                            lista.push('Se anula la mensualidad que está sin pagar. El plan ya está suspendido, así que el débito termina.');
+                        } else {
+                            lista.push('El cliente sigue entrenando hasta el ' + (datos.finPeriodo || 'fin del periodo pagado') + '.');
+                        }
                         if (datos.sinPreaviso.multa > 0) {
                             lista.push('Se cobra una multa de ' + pesos(datos.sinPreaviso.multa) + ' a la tarjeta inscrita.');
                         }
                         lista.push('La tarjeta inscrita se elimina cuando no queden cobros pendientes.');
                     } else {
                         lista.push('La cancelación queda efectiva el ' + datos.preaviso.efectiva + ' (preaviso de ' + datos.preaviso.dias + ' días).');
-                        if (datos.pendiente && datos.preaviso.cobraPendiente) {
+                        if (datos.pendiente && datos.preaviso.cobraPendiente && datos.enMora) {
+                            lista.push('La mensualidad del ' + datos.pendiente.fecha + ' por ' + pesos(datos.pendiente.monto) + ' sigue debiéndose: se puede cobrar o recibir en sede hasta la fecha efectiva. Si no se paga, el débito se cierra ese día.');
+                        } else if (datos.pendiente && datos.preaviso.cobraPendiente) {
                             lista.push('Todavía se cobra la mensualidad del ' + datos.pendiente.fecha + ' por ' + pesos(datos.pendiente.monto) + ', y cualquier otra anterior a la fecha efectiva.');
                         } else {
                             lista.push('No queda ninguna mensualidad por cobrar antes de esa fecha.');
@@ -313,7 +479,9 @@
                         if (datos.preaviso.multa > 0) {
                             lista.push('Se cobra una multa de ' + pesos(datos.preaviso.multa) + ' a la tarjeta inscrita.');
                         }
-                        lista.push('El cliente entrena hasta que termine el último periodo pagado; después se elimina la tarjeta.');
+                        lista.push(datos.enMora
+                            ? 'El plan sigue suspendido mientras no se pague; la tarjeta se elimina cuando el débito termine.'
+                            : 'El cliente entrena hasta que termine el último periodo pagado; después se elimina la tarjeta.');
                     }
 
                     lista.push('Se envía un correo al cliente con el aviso.');
@@ -437,6 +605,7 @@
             'plan' => optional($suscripcion->plan)->nombre_plan,
             'tarjeta' => $suscripcion->token ? $suscripcion->token->descripcion : null,
             'maximo' => (int) config('pagos.reintentos_max', 3),
+            'intervalo' => (int) config('pagos.reintento_intervalo_dias', 3),
         ];
     @endphp
 
@@ -456,26 +625,32 @@
 
             function consecuencias(cobro) {
                 var intento = cobro.intentos + 1;
-                var esUltimo = intento >= contexto.maximo;
+                var quedanAutomaticos = intento < contexto.maximo;
+                var esMensualidad = cobro.concepto === 'mensualidad';
                 var lista = [];
 
                 lista.push('Se cobra ahora ' + (nombres[cobro.concepto] || cobro.concepto)
                     + (cobro.concepto === 'multa' ? '' : ' ' + cobro.numero)
                     + ' por ' + pesos(cobro.monto)
                     + (contexto.tarjeta ? ' a la ' + contexto.tarjeta + '.' : ' a la tarjeta inscrita.'));
-                lista.push('Es el intento ' + intento + ' de ' + contexto.maximo + '.');
+                lista.push('Es el intento ' + intento + (quedanAutomaticos || intento === contexto.maximo ? ' de ' + contexto.maximo : ' (los ' + contexto.maximo + ' automáticos ya se agotaron)') + '.');
 
-                if (!esUltimo) {
-                    lista.push('Si la tarjeta lo rechaza, queda programado otro intento.');
-                } else if (cobro.concepto === 'mensualidad') {
-                    lista.push('Es el último intento: si la tarjeta lo rechaza, el plan se da de baja y se elimina la tarjeta.');
+                if (esMensualidad) {
+                    lista.push('Si se aprueba, el plan queda activo y el cliente recibe la factura por correo.');
+                    lista.push('Si la tarjeta lo rechaza, el plan queda suspendido' + (quedanAutomaticos
+                        ? ' y se programa otro intento automático en ' + contexto.intervalo + ' días.'
+                        : ' y no quedan intentos automáticos: habrá que cobrar de nuevo o recibir el pago en sede.'));
                 } else {
-                    lista.push('Es el último intento: si la tarjeta lo rechaza, el cobro queda como fallido y se avisa a administración.');
+                    lista.push('Si se aprueba, el cliente recibe el aviso por correo.');
+                    lista.push(quedanAutomaticos
+                        ? 'Si la tarjeta lo rechaza, se programa otro intento automático en ' + contexto.intervalo + ' días.'
+                        : 'Si la tarjeta lo rechaza, el cobro sigue pendiente y se avisa a administración.');
                 }
 
-                lista.push('Si se aprueba, el cliente recibe el correo con el comprobante.');
+                lista.push('La tarjeta inscrita no se elimina por un rechazo.');
 
-                return { lista: lista, esUltimo: esUltimo };
+                // "esUltimo" solo cambia el color del aviso: ya no hay baja automática.
+                return { lista: lista, esUltimo: false };
             }
 
             // Nodos de texto, no HTML: el nombre del cliente lo escribió una persona.
@@ -564,6 +739,255 @@
                     });
                 });
             });
+        })();
+    </script>
+    @endpush
+
+    {{-- Confirmación del pago recibido en sede y del descuento. --}}
+    @push('js')
+    <script>
+        (function () {
+            var cliente = @json(optional($suscripcion->persona)->nombre_completo);
+            var plan = @json(optional($suscripcion->plan)->nombre_plan);
+
+            function pesos(valor) {
+                return '$ ' + Number(valor || 0).toLocaleString('es-CO');
+            }
+
+            // Nodos de texto, no HTML: nombre, motivo y observación los escribe una persona.
+            function contenido(lista) {
+                var caja = document.createElement('div');
+                caja.style.textAlign = 'left';
+                caja.style.fontSize = '15px';
+
+                var quien = document.createElement('p');
+                quien.style.marginBottom = '12px';
+                var negrita = document.createElement('b');
+                negrita.textContent = cliente || 'Cliente';
+                quien.appendChild(negrita);
+                quien.appendChild(document.createTextNode(plan ? ' · ' + plan : ''));
+                caja.appendChild(quien);
+
+                var ul = document.createElement('ul');
+                ul.style.paddingLeft = '20px';
+                ul.style.listStyle = 'disc';
+                lista.forEach(function (texto) {
+                    var item = document.createElement('li');
+                    item.style.marginBottom = '6px';
+                    item.textContent = texto;
+                    ul.appendChild(item);
+                });
+                caja.appendChild(ul);
+
+                return caja;
+            }
+
+            function aviso(titulo, texto, campo) {
+                if (window.Swal) {
+                    Swal.fire({ icon: 'warning', title: titulo, text: texto, confirmButtonText: 'Entendido', confirmButtonColor: '#111827' })
+                        .then(function () { if (campo) { campo.focus(); } });
+                } else {
+                    alert(texto);
+                    if (campo) { campo.focus(); }
+                }
+            }
+
+            // Pide confirmación y envía una sola vez (evita registrar dos veces por doble clic).
+            function confirmar(formulario, titulo, lista, boton) {
+                function enviar() {
+                    var submit = formulario.querySelector('button[type="submit"]');
+                    if (submit) { submit.disabled = true; }
+                    formulario.dataset.enviado = '1';
+                    formulario.submit();
+                }
+
+                if (!window.Swal) {
+                    if (confirm(titulo + '\n\n' + lista.join('\n'))) { enviar(); }
+                    return;
+                }
+
+                Swal.fire({
+                    icon: 'question',
+                    title: titulo,
+                    html: contenido(lista),
+                    showCancelButton: true,
+                    focusCancel: true,
+                    reverseButtons: true,
+                    confirmButtonText: boton,
+                    cancelButtonText: 'No, volver',
+                    confirmButtonColor: '#111827',
+                    cancelButtonColor: '#6b7280',
+                    width: 560
+                }).then(function (resultado) {
+                    if (resultado.isConfirmed) { enviar(); }
+                });
+            }
+
+            /* ---------- Pago recibido en sede ---------- */
+            var pago = document.getElementById('form-pago-sede');
+
+            if (pago) {
+                pago.addEventListener('submit', function (evento) {
+                    evento.preventDefault();
+                    if (pago.dataset.enviado) { return; }
+
+                    var cobro = pago.querySelector('[name="cobro_id"]').selectedOptions[0];
+                    var medio = pago.querySelector('[name="medio"]');
+                    var referencia = (pago.querySelector('[name="referencia"]').value || '').trim();
+                    var observacion = pago.querySelector('[name="observacion"]');
+
+                    if (medio.value === 'otro' && (observacion.value || '').trim() === '') {
+                        aviso('Falta la observación', 'Con el medio "Otro" describe en la observación cómo se recibió el pago.', observacion);
+                        return;
+                    }
+
+                    var monto = parseInt(cobro.dataset.monto, 10) || 0;
+                    var lista = [
+                        'Confirmas que YA recibiste ' + pesos(monto) + ' por ' + cobro.dataset.nombre.toLowerCase()
+                            + ' (' + medio.selectedOptions[0].textContent.trim().toLowerCase() + (referencia ? ', recibo ' + referencia : '') + ').',
+                        'No se hace ningún cargo a la tarjeta inscrita.'
+                    ];
+
+                    if (cobro.dataset.concepto === 'mensualidad') {
+                        lista.push('El plan queda activo, se genera la factura y se envía al correo del cliente.');
+                        lista.push('La siguiente mensualidad queda programada para cobrarse a la tarjeta en su fecha.');
+                    } else {
+                        lista.push('El cliente recibe el aviso del pago por correo.');
+                    }
+
+                    lista.push('Queda registrado a tu nombre en la auditoría. No se puede deshacer desde el panel.');
+
+                    confirmar(pago, '¿Registrar el pago recibido?', lista, 'Sí, recibí ' + pesos(monto));
+                });
+            }
+
+            /* ---------- Descuento ---------- */
+            var descuento = document.getElementById('form-descuento');
+
+            if (descuento) {
+                var original = parseInt(descuento.dataset.original, 10) || 0;
+                var actual = parseInt(descuento.dataset.actual, 10) || 0;
+                var minimo = parseInt(descuento.dataset.minimo, 10) || 0;
+                var tipo = descuento.querySelector('[name="tipo"]');
+                var cantidad = descuento.querySelector('[name="cantidad"]');
+                var motivo = descuento.querySelector('[name="motivo"]');
+                var vista = document.getElementById('descuento_vista_previa');
+                var etiqueta = document.getElementById('descuento_cantidad_etiqueta');
+
+                function digitos(texto) {
+                    return String(texto == null ? '' : texto).replace(/\D/g, '');
+                }
+
+                // "$ 10.000" cuando el descuento es en pesos; solo el número si es porcentaje.
+                function conFormato(texto) {
+                    var d = digitos(texto).replace(/^0+(?=\d)/, '');
+
+                    if (tipo.value !== 'valor') { return d.slice(0, 2); }
+
+                    return d === '' ? '' : '$ ' + d.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+                }
+
+                // Da formato sin que el cursor salte al final mientras se escribe.
+                function formatear() {
+                    var posicion = cantidad.selectionStart;
+                    var aLaDerecha = posicion == null ? 0 : digitos(cantidad.value.slice(posicion)).length;
+                    var formateado = conFormato(cantidad.value);
+                    cantidad.value = formateado;
+
+                    if (posicion != null && document.activeElement === cantidad) {
+                        var cursor = formateado.length;
+                        var vistos = 0;
+                        while (cursor > 0 && vistos < aLaDerecha) {
+                            cursor--;
+                            if (/\d/.test(formateado.charAt(cursor))) { vistos++; }
+                        }
+                        cantidad.setSelectionRange(cursor, cursor);
+                    }
+                }
+
+                function numero() {
+                    var d = digitos(cantidad.value);
+                    return d === '' ? NaN : parseInt(d, 10);
+                }
+
+                // Mismo cálculo que el servidor (que es quien decide el valor final).
+                function nuevoValor() {
+                    var n = numero();
+
+                    if (tipo.value === 'quitar') { return original; }
+                    if (isNaN(n) || n < 1) { return null; }
+
+                    return tipo.value === 'porcentaje' ? Math.round(original * (100 - n) / 100) : original - n;
+                }
+
+                function error(valor) {
+                    if (valor === null) { return 'Indica de cuánto es el descuento.'; }
+                    if (tipo.value === 'porcentaje' && numero() > 99) { return 'El porcentaje va de 1 a 99.'; }
+                    if (valor < minimo) { return 'El valor a cobrar no puede quedar por debajo de ' + pesos(minimo) + '.'; }
+                    if (valor === actual) { return 'El cobro ya tiene ese valor.'; }
+                    return null;
+                }
+
+                function pintar() {
+                    var quitar = tipo.value === 'quitar';
+                    cantidad.disabled = quitar;
+                    motivo.disabled = quitar;
+
+                    etiqueta.textContent = tipo.value === 'valor' ? 'Descuento en pesos' : (quitar ? 'Descuento' : 'Porcentaje de descuento (1 a 99)');
+                    cantidad.placeholder = tipo.value === 'valor' ? '$ 0' : (quitar ? '' : '0');
+                    if (quitar) { cantidad.value = ''; } else { formatear(); }
+
+                    var valor = nuevoValor();
+
+                    if (quitar) {
+                        vista.textContent = 'La mensualidad vuelve a ' + pesos(original) + '.';
+                    } else if (valor === null) {
+                        vista.textContent = 'Valor de la mensualidad: ' + pesos(original) + '.';
+                    } else {
+                        vista.textContent = error(valor) || ('Se cobrará ' + pesos(valor) + ' en vez de ' + pesos(original) + ' (descuento de ' + pesos(original - valor) + ').');
+                    }
+                }
+
+                // Al cambiar de tipo el número escrito ya no significa lo mismo: se limpia.
+                tipo.addEventListener('change', function () {
+                    cantidad.value = '';
+                    pintar();
+                });
+                cantidad.addEventListener('input', pintar);
+                pintar();
+
+                descuento.addEventListener('submit', function (evento) {
+                    evento.preventDefault();
+                    if (descuento.dataset.enviado) { return; }
+
+                    var valor = nuevoValor();
+                    var problema = error(valor);
+
+                    if (problema) {
+                        aviso('Revisa el descuento', problema, cantidad);
+                        return;
+                    }
+
+                    if (tipo.value !== 'quitar' && (motivo.value || '').trim().length < 5) {
+                        aviso('Falta el motivo', 'Escribe el motivo del descuento (mínimo 5 caracteres). Queda guardado en la auditoría.', motivo);
+                        return;
+                    }
+
+                    var nombre = descuento.dataset.nombre.toLowerCase();
+                    var lista = tipo.value === 'quitar'
+                        ? ['Se retira el descuento: la ' + nombre + ' vuelve a ' + pesos(original) + '.']
+                        : [
+                            'La ' + nombre + ' se cobrará por ' + pesos(valor) + ' en vez de ' + pesos(original) + ' (descuento de ' + pesos(original - valor) + ').',
+                            'Solo aplica a este cobro: el mes siguiente vuelve a su tarifa.',
+                            'Se avisa al cliente por correo.'
+                        ];
+
+                    lista.push('Queda registrado a tu nombre en la auditoría.');
+
+                    confirmar(descuento, tipo.value === 'quitar' ? '¿Quitar el descuento?' : '¿Aplicar el descuento?', lista,
+                        tipo.value === 'quitar' ? 'Sí, quitarlo' : 'Sí, cobrar ' + pesos(valor));
+                });
+            }
         })();
     </script>
     @endpush

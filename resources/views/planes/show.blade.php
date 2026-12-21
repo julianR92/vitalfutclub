@@ -241,16 +241,16 @@
                                                             <td>
                                                                 @if ($detalle->tipo)
                                                                     <span
-                                                                        class="px-2 py-1 text-xs rounded bg-purple-100 text-purple-800">
-                                                                        {{ $detalle->tipo }}
+                                                                        class="px-2 py-1 text-xs rounded {{ $detalle->tipo === 'beneficio' ? 'bg-green-100 text-green-800' : ($detalle->tipo === 'restriccion' ? 'bg-gray-200 text-gray-700' : 'bg-purple-100 text-purple-800') }}">
+                                                                        {{ \App\Models\PlanDetalle::TIPOS[$detalle->tipo] ?? $detalle->tipo }}
                                                                     </span>
                                                                 @else
                                                                     <span class="text-gray-400">-</span>
                                                                 @endif
                                                             </td>
                                                             <td class="text-center">
-                                                                <button
-                                                                    onclick="editarDetalle({{ $detalle->id }}, '{{ $detalle->titulo }}', '{{ $detalle->descripcion }}', '{{ $detalle->icono }}', {{ $detalle->orden }}, '{{ $detalle->tipo }}')"
+                                                                <button type="button" onclick="editarDetalle(this)"
+                                                                    data-detalle="{{ json_encode($detalle->only(['id', 'titulo', 'descripcion', 'icono', 'orden', 'tipo'])) }}"
                                                                     class="bg-purple-600 hover:bg-purple-700 text-white px-3 py-1 rounded inline-flex items-center mr-1"
                                                                     title="Editar">
                                                                     <i class="fas fa-edit"></i>
@@ -319,7 +319,7 @@
                 <!-- Contenido del modal -->
                 <div class="p-6">
 
-                    <form id="formDetalle" method="POST">
+                    <form id="formDetalle" method="POST" onsubmit="return validarDetalle()">
                         @csrf
                         <input type="hidden" id="detalleId" name="detalle_id" value="">
                         <input type="hidden" id="metodoPut" name="_method" value="">
@@ -351,7 +351,7 @@
                                     <i class="fas fa-icons mr-2 text-blue-600"></i>Seleccione un Icono *
                                 </label>
                                 <input type="hidden" name="icono" id="icono" required>
-                                <div class="flex flex-wrap gap-2 max-h-48 overflow-y-auto p-3 border border-gray-200 rounded-lg bg-gray-50">
+                                <div id="icono-lista" class="flex flex-wrap gap-2 max-h-48 overflow-y-auto p-3 border border-gray-200 rounded-lg bg-gray-50">
                                     <!-- Iconos de fútbol y entrenamiento -->
                                     <button type="button" onclick="seleccionarIcono('fas fa-futbol')" data-icon="fas fa-futbol"
                                         class="icon-option p-2 border-2 border-gray-300 rounded-lg hover:border-blue-500 hover:bg-blue-50 transition-all duration-200 cursor-pointer"
@@ -430,7 +430,7 @@
                                     </button>
                                 </div>
                                 <p class="text-xs text-gray-500 mt-2" id="icono-seleccionado">
-                                    <i class="fas fa-info-circle mr-1"></i>Seleccione un icono de la lista
+                                    <i class="fas fa-info-circle mr-1"></i>Seleccione un icono de la lista: es el que se muestra en la página web
                                 </p>
                             </div>
 
@@ -454,11 +454,13 @@
                                     class="w-full px-4 py-2.5 border border-gray-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all duration-200"
                                     required>
                                     <option value="">Seleccione..</option>
-                                    <option value="caracteristica">caracteristica</option>
-                                    <option value="beneficio">beneficio</option>
-                                    <option value="restriccion">restriccion</option>
-
+                                    <option value="caracteristica">Característica: lo que incluye el plan</option>
+                                    <option value="beneficio">Beneficio: una ventaja que quieres resaltar</option>
+                                    <option value="restriccion">Restricción: una condición o límite</option>
                                 </select>
+                                <p class="text-xs text-gray-500 mt-2" id="tipo-ayuda">
+                                    <i class="fas fa-info-circle mr-1"></i>El tipo define cómo se ve el detalle en la tarjeta del plan de la página web.
+                                </p>
                             </div>
                         </div>
 
@@ -506,95 +508,124 @@
                 toastr.success('{{ session('success') }}');
             @endif
 
-            // Mostrar errores de validación
-            @if ($errors->any())
-                toastr.error('{{ $errors->first() }}');
-                // Reabrir el modal si hay errores
-                setTimeout(() => mostrarModalDetalle(), 100);
+            @if (session('error'))
+                toastr.error(@json(session('error')));
             @endif
+
+            // Errores de validación: se reabre el modal con lo que se había escrito
+            @if ($errors->any())
+                toastr.error(@json($errors->first()));
+                {{-- json_encode y no @json: en Laravel 8 @json corta el arreglo en la primera coma --}}
+                setTimeout(() => abrirModalDetalle({!! json_encode([
+                    'id' => old('detalle_id'),
+                    'titulo' => old('titulo'),
+                    'descripcion' => old('descripcion'),
+                    'icono' => old('icono'),
+                    'orden' => old('orden', 0),
+                    'tipo' => old('tipo'),
+                ], JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT) !!}), 100);
+            @endif
+
+            document.getElementById('tipo').addEventListener('change', mostrarAyudaTipo);
         });
 
-        function seleccionarIcono(iconClass) {
-            // Actualizar el campo hidden
-            document.getElementById('icono').value = iconClass;
+        // Cómo pinta la landing cada tipo (planes-by-city.component)
+        const AYUDA_TIPO = {
+            caracteristica: 'En la página web sale con su icono en naranja, junto a la duración y las clases.',
+            beneficio: 'En la página web sale resaltado: icono en verde y texto en negrita.',
+            restriccion: 'En la página web sale en gris y al final de la lista, junto a las condiciones del plan.',
+        };
+        const AYUDA_TIPO_VACIA = 'El tipo define cómo se ve el detalle en la tarjeta del plan de la página web.';
+        const AYUDA_ICONO = 'Seleccione un icono de la lista: es el que se muestra en la página web';
 
-            // Remover selección anterior
+        function mostrarAyudaTipo() {
+            const tipo = document.getElementById('tipo').value;
+            const ayuda = document.getElementById('tipo-ayuda');
+            ayuda.innerHTML = '<i class="fas fa-info-circle mr-1"></i>';
+            ayuda.appendChild(document.createTextNode(AYUDA_TIPO[tipo] || AYUDA_TIPO_VACIA));
+        }
+
+        function marcarIcono(iconClass) {
             document.querySelectorAll('.icon-option').forEach(btn => {
-                btn.classList.remove('border-blue-600', 'bg-blue-100', 'ring-2', 'ring-blue-400');
-                btn.classList.add('border-gray-300');
+                const elegido = !!iconClass && btn.dataset.icon === iconClass;
+                btn.classList.toggle('border-gray-300', !elegido);
+                ['border-blue-600', 'bg-blue-100', 'ring-2', 'ring-blue-400'].forEach(c => btn.classList.toggle(c, elegido));
             });
 
-            // Marcar el icono seleccionado
-            const selectedBtn = document.querySelector(`[data-icon="${iconClass}"]`);
-            if (selectedBtn) {
-                selectedBtn.classList.remove('border-gray-300');
-                selectedBtn.classList.add('border-blue-600', 'bg-blue-100', 'ring-2', 'ring-blue-400');
-            }
+            const lista = document.getElementById('icono-lista');
+            lista.style.borderColor = '';
+            lista.style.boxShadow = '';
 
-            // Actualizar mensaje
-            document.getElementById('icono-seleccionado').innerHTML =
-                `<i class="${iconClass} mr-1 text-blue-600"></i>Icono seleccionado: <strong>${iconClass}</strong>`;
+            const mensaje = document.getElementById('icono-seleccionado');
+            mensaje.style.color = '';
+            if (iconClass) {
+                mensaje.innerHTML = '<i class="mr-1 text-blue-600"></i>Icono seleccionado: <strong></strong>';
+                mensaje.querySelector('i').className = iconClass + ' mr-1 text-blue-600';
+                mensaje.querySelector('strong').textContent = iconClass;
+            } else {
+                mensaje.innerHTML = '<i class="fas fa-info-circle mr-1"></i>' + AYUDA_ICONO;
+            }
+        }
+
+        function seleccionarIcono(iconClass) {
+            document.getElementById('icono').value = iconClass;
+            marcarIcono(iconClass);
+        }
+
+        // El icono va en un campo oculto: el navegador no avisa si falta
+        function validarDetalle() {
+            if (document.getElementById('icono').value) return true;
+
+            const lista = document.getElementById('icono-lista');
+            lista.style.borderColor = '#ef4444';
+            lista.style.boxShadow = '0 0 0 2px rgba(239, 68, 68, 0.25)';
+            const mensaje = document.getElementById('icono-seleccionado');
+            mensaje.style.color = '#dc2626';
+            mensaje.innerHTML = '<i class="fas fa-exclamation-circle mr-1"></i>Debe seleccionar un icono para guardar el detalle';
+            lista.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            toastr.error('Debe seleccionar un icono.');
+            return false;
+        }
+
+        /** Abre el modal. Con `detalle.id` edita; sin él, agrega. */
+        function abrirModalDetalle(detalle) {
+            detalle = detalle || {};
+            const modal = document.getElementById('modalDetalle');
+            const esEdicion = !!detalle.id;
+
+            document.getElementById('modalTitulo').innerHTML = esEdicion
+                ? '<i class="fas fa-edit mr-2"></i>Editar Detalle'
+                : '<i class="fas fa-plus-circle mr-2"></i>Agregar Detalle';
+            document.getElementById('formDetalle').action = esEdicion
+                ? `/planes/{{ $plan->id }}/detalles/${detalle.id}`
+                : '{{ route('planes.detalles.store', $plan) }}';
+            document.getElementById('metodoPut').value = esEdicion ? 'PUT' : '';
+            document.getElementById('detalleId').value = detalle.id || '';
+            document.getElementById('titulo').value = detalle.titulo || '';
+            document.getElementById('descripcion').value = detalle.descripcion || '';
+            document.getElementById('icono').value = detalle.icono || '';
+            document.getElementById('orden_detalle').value = detalle.orden || 0;
+            document.getElementById('tipo').value = detalle.tipo || '';
+
+            marcarIcono(detalle.icono || '');
+            mostrarAyudaTipo();
+
+            modal.classList.remove('hidden');
+            setTimeout(() => {
+                modal.style.opacity = '1';
+                modal.querySelector('.bg-white').style.transform = 'scale(1)';
+            }, 10);
+
+            // Focus en el primer campo
+            setTimeout(() => document.getElementById('titulo').focus(), 300);
         }
 
         function mostrarModalDetalle() {
-            const modal = document.getElementById('modalDetalle');
-            const modalTitulo = document.getElementById('modalTitulo');
-
-            modalTitulo.innerHTML = '<i class="fas fa-plus-circle mr-2"></i>Agregar Detalle';
-            document.getElementById('formDetalle').action = '{{ route('planes.detalles.store', $plan) }}';
-            document.getElementById('metodoPut').value = '';
-            document.getElementById('detalleId').value = '';
-            document.getElementById('titulo').value = '';
-            document.getElementById('descripcion').value = '';
-            document.getElementById('icono').value = '';
-            document.getElementById('orden_detalle').value = '0';
-            document.getElementById('tipo').value = '';
-
-            // Remover selección de iconos
-            document.querySelectorAll('.icon-option').forEach(btn => {
-                btn.classList.remove('border-blue-600', 'bg-blue-100', 'ring-2', 'ring-blue-400');
-                btn.classList.add('border-gray-300');
-            });
-            document.getElementById('icono-seleccionado').innerHTML =
-                '<i class="fas fa-info-circle mr-1"></i>Seleccione un icono de la lista';
-
-            modal.classList.remove('hidden');
-            setTimeout(() => {
-                modal.style.opacity = '1';
-                modal.querySelector('.bg-white').style.transform = 'scale(1)';
-            }, 10);
-
-            // Focus en el primer campo
-            setTimeout(() => document.getElementById('titulo').focus(), 300);
+            abrirModalDetalle({});
         }
 
-        function editarDetalle(id, titulo, descripcion, icono, orden, tipo) {
-            const modal = document.getElementById('modalDetalle');
-            const modalTitulo = document.getElementById('modalTitulo');
-
-            modalTitulo.innerHTML = '<i class="fas fa-edit mr-2"></i>Editar Detalle';
-            document.getElementById('formDetalle').action = `/planes/{{ $plan->id }}/detalles/${id}`;
-            document.getElementById('metodoPut').value = 'PUT';
-            document.getElementById('detalleId').value = id;
-            document.getElementById('titulo').value = titulo;
-            document.getElementById('descripcion').value = descripcion || '';
-            document.getElementById('icono').value = icono || '';
-            document.getElementById('orden_detalle').value = orden;
-            document.getElementById('tipo').value = tipo || '';
-
-            // Seleccionar el icono actual
-            if (icono) {
-                setTimeout(() => seleccionarIcono(icono), 100);
-            }
-
-            modal.classList.remove('hidden');
-            setTimeout(() => {
-                modal.style.opacity = '1';
-                modal.querySelector('.bg-white').style.transform = 'scale(1)';
-            }, 10);
-
-            // Focus en el primer campo
-            setTimeout(() => document.getElementById('titulo').focus(), 300);
+        function editarDetalle(boton) {
+            abrirModalDetalle(JSON.parse(boton.dataset.detalle));
         }
 
         function cerrarModalDetalle() {

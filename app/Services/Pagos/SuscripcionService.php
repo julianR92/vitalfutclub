@@ -22,11 +22,19 @@ use Illuminate\Support\Str;
 
 /**
  * Motor del débito automático: alta de la suscripción, cobro de cada ciclo
- * con la tarjeta tokenizada, reintentos, baja por mora, cancelación y baja
- * del token.
+ * con la tarjeta tokenizada, reintentos, mora, pagos recibidos en sede,
+ * descuentos, cancelación y baja del token.
  *
- * Modelo: cada mensualidad aprobada cierra el per_plan del periodo anterior
+ * Modelo: cada mensualidad pagada cierra el per_plan del periodo anterior
  * y abre uno nuevo (de la fecha de cobro a la siguiente).
+ *
+ * Mora: al primer rechazo de una mensualidad el plan se suspende (sin pago
+ * no hay servicio) y la tarjeta sigue inscrita. Se reintenta cada
+ * `pagos.reintento_intervalo_dias` hasta `pagos.reintentos_max` cobros; si
+ * todos fallan el cobro queda "fallido" (pendiente) y la suscripción en mora
+ * hasta que desde el panel se cobre, se reciba el pago o se cancele. Un
+ * rechazo NUNCA elimina la tarjeta: solo se da de baja cuando el débito
+ * termina o con la baja inmediata desde el panel.
  */
 class SuscripcionService
 {
@@ -185,8 +193,11 @@ class SuscripcionService
     /**
      * Ejecuta un intento de cobro contra la pasarela.
      * Seguro frente a ejecuciones simultáneas y a repeticiones.
+     *
+     * $manual = true (panel): también cobra uno que ya agotó los cobros
+     * automáticos ("fallido"). El cron nunca lo hace.
      */
-    public function procesarCobro(SuscripcionCobro $cobro): SuscripcionCobro
+    public function procesarCobro(SuscripcionCobro $cobro, bool $manual = false): SuscripcionCobro
     {
         $candado = Cache::lock('pagos:cobro:'.$cobro->id, 180);
 
@@ -196,11 +207,13 @@ class SuscripcionService
 
         try {
             $cobro = SuscripcionCobro::with(['suscripcion.token', 'suscripcion.persona', 'suscripcion.plan'])->find($cobro->id);
+            $cobrables = $manual ? SuscripcionCobro::ESTADOS_PENDIENTES : [SuscripcionCobro::ESTADO_PROGRAMADO];
 
-            if (! $cobro || $cobro->estado !== SuscripcionCobro::ESTADO_PROGRAMADO) {
+            if (! $cobro || ! in_array($cobro->estado, $cobrables, true)) {
                 return $cobro;
             }
 
+            $anterior = $cobro->estado;
             $suscripcion = $cobro->suscripcion;
             $motivo = $this->motivoNoCobrable($cobro, $suscripcion);
 
@@ -230,8 +243,9 @@ class SuscripcionService
                 'request_data' => ['reference' => $referencia, 'total' => $cobro->monto, 'concepto' => $cobro->concepto],
             ]);
 
-            AuditoriaPagos::registrar('cobro', $cobro->id, 'intento_enviado', SuscripcionCobro::ESTADO_PROGRAMADO, SuscripcionCobro::ESTADO_EN_PROCESO, [
+            AuditoriaPagos::registrar('cobro', $cobro->id, 'intento_enviado', $anterior, SuscripcionCobro::ESTADO_EN_PROCESO, [
                 'intento' => $intento, 'referencia' => $referencia, 'monto' => $cobro->monto,
+                'concepto' => $cobro->concepto, 'ciclo' => $cobro->numero_ciclo, 'manual' => $manual,
             ]);
 
             return $this->enviarCobro($cobro, $transaccion);
@@ -333,40 +347,63 @@ class SuscripcionService
         return $cobro;
     }
 
-    private function cobroAprobado(SuscripcionCobro $cobro, TransaccionPago $transaccion): SuscripcionCobro
+    /**
+     * El cobro quedó pagado: con la tarjeta inscrita ($transaccion) o con un
+     * pago recibido en sede ($pagoManual: medio, referencia, observacion,
+     * user_id). En los dos casos abre el periodo, factura y sigue el ciclo.
+     */
+    private function cobroAprobado(SuscripcionCobro $cobro, ?TransaccionPago $transaccion, array $pagoManual = []): SuscripcionCobro
     {
         $suscripcion = $cobro->suscripcion;
+        $anterior = $cobro->estado;
+        $esManual = $transaccion === null;
         $perPlan = null;
 
-        DB::transaction(function () use ($cobro, $transaccion, $suscripcion, &$perPlan) {
+        DB::transaction(function () use ($cobro, $transaccion, $pagoManual, $esManual, $suscripcion, &$perPlan) {
             $cobro->forceFill([
                 'estado' => SuscripcionCobro::ESTADO_APROBADO,
                 'aprobado_at' => Carbon::now(),
-                'transaccion_id' => $transaccion->id,
+                'transaccion_id' => $esManual ? null : $transaccion->id,
                 'proximo_intento' => null,
                 'mensaje' => null,
+                'medio_pago' => $esManual ? $pagoManual['medio'] : SuscripcionCobro::MEDIO_TARJETA,
+                'pago_referencia' => $esManual ? ($pagoManual['referencia'] ?? null) : null,
+                'pago_observacion' => $esManual ? ($pagoManual['observacion'] ?? null) : null,
+                'pago_registrado_por' => $esManual ? ($pagoManual['user_id'] ?? null) : null,
             ])->save();
 
             if ($cobro->concepto === SuscripcionCobro::CONCEPTO_MENSUALIDAD) {
                 $perPlan = $this->abrirNuevoPeriodo($suscripcion, $cobro);
-                $transaccion->forceFill(['per_plan_id' => $perPlan->id])->save();
+
+                if (! $esManual) {
+                    $transaccion->forceFill(['per_plan_id' => $perPlan->id])->save();
+                }
             } elseif ($cobro->concepto === SuscripcionCobro::CONCEPTO_SEGURO) {
                 $this->registrarCobertura($suscripcion, $cobro);
             }
         });
 
-        AuditoriaPagos::registrar('cobro', $cobro->id, 'aprobado', SuscripcionCobro::ESTADO_EN_PROCESO, SuscripcionCobro::ESTADO_APROBADO, [
-            'concepto' => $cobro->concepto, 'ciclo' => $cobro->numero_ciclo, 'monto' => $cobro->monto,
-            'intento' => $cobro->intentos, 'autorizacion' => $transaccion->autorizacion,
-        ]);
+        if ($esManual) {
+            AuditoriaPagos::registrar('cobro', $cobro->id, 'pago_manual', $anterior, SuscripcionCobro::ESTADO_APROBADO, [
+                'concepto' => $cobro->concepto, 'ciclo' => $cobro->numero_ciclo, 'monto' => $cobro->monto,
+                'medio' => $cobro->medio_pago, 'referencia' => $cobro->pago_referencia,
+                'observacion' => $cobro->pago_observacion, 'per_plan_id' => $perPlan ? $perPlan->id : null,
+            ]);
+        } else {
+            AuditoriaPagos::registrar('cobro', $cobro->id, 'aprobado', $anterior, SuscripcionCobro::ESTADO_APROBADO, [
+                'concepto' => $cobro->concepto, 'ciclo' => $cobro->numero_ciclo, 'monto' => $cobro->monto,
+                'intento' => $cobro->intentos, 'autorizacion' => $transaccion->autorizacion,
+            ]);
+        }
 
         $persona = $suscripcion->persona;
         $plan = $suscripcion->plan;
+        $forma = $esManual ? 'recibido en la sede ('.mb_strtolower($cobro->nombreMedioPago()).')' : 'con tu tarjeta inscrita';
 
         if ($perPlan) {
             try {
                 $this->ventas->emitirFactura($perPlan, [
-                    'concepto' => $plan->nombre_plan.' - mes '.$cobro->numero_ciclo.' (débito automático)',
+                    'concepto' => $plan->nombre_plan.' - mes '.$cobro->numero_ciclo.($esManual ? ' (pago en sede)' : ' (débito automático)'),
                     'valor_unitario' => $cobro->monto,
                 ]);
             } catch (\Throwable $e) {
@@ -374,10 +411,10 @@ class SuscripcionService
             }
         } elseif ($cobro->concepto === SuscripcionCobro::CONCEPTO_SEGURO) {
             $this->notificador->avisar($persona, 'Pago de seguro VitalFut', $persona->nombres.', registramos el pago de tu seguro por '
-                .NotificadorPagos::pesos($cobro->monto).' con tu tarjeta inscrita. Vigencia hasta '.optional($cobro->periodo_hasta)->toDateString().'.');
+                .NotificadorPagos::pesos($cobro->monto).' '.$forma.'. Vigencia hasta '.optional($cobro->periodo_hasta)->toDateString().'.');
         } else {
-            $this->notificador->avisar($persona, 'Pago registrado VitalFut', $persona->nombres.', registramos un cobro por '
-                .NotificadorPagos::pesos($cobro->monto).' ('.$cobro->concepto.') con tu tarjeta inscrita.');
+            $this->notificador->avisar($persona, 'Pago registrado VitalFut', $persona->nombres.', registramos un pago por '
+                .NotificadorPagos::pesos($cobro->monto).' ('.$cobro->concepto.') '.$forma.'.');
         }
 
         $this->liberarTokenSiTermino($suscripcion->fresh());
@@ -385,6 +422,12 @@ class SuscripcionService
         return $cobro;
     }
 
+    /**
+     * Cobro rechazado por el banco. En una mensualidad el plan se suspende
+     * desde el PRIMER rechazo; la tarjeta inscrita no se toca. Mientras queden
+     * cobros automáticos se programa el siguiente; agotados, el cobro queda
+     * "fallido" (pendiente) para gestionarlo desde el panel.
+     */
     private function cobroRechazado(SuscripcionCobro $cobro, TransaccionPago $transaccion): SuscripcionCobro
     {
         $suscripcion = $cobro->suscripcion;
@@ -392,58 +435,267 @@ class SuscripcionService
         $plan = $suscripcion->plan;
         $maximo = (int) config('pagos.reintentos_max', 3);
         $agotado = $cobro->intentos >= $maximo;
+        $proximo = $agotado ? null : Carbon::today()->addDays((int) config('pagos.reintento_intervalo_dias', 3));
+        $nuevoEstado = $agotado ? SuscripcionCobro::ESTADO_FALLIDO : SuscripcionCobro::ESTADO_PROGRAMADO;
 
-        if (! $agotado) {
-            $proximo = Carbon::today()->addDays((int) config('pagos.reintento_intervalo_dias', 1));
-
-            DB::transaction(function () use ($cobro, $transaccion, $suscripcion, $proximo) {
-                $cobro->forceFill([
-                    'estado' => SuscripcionCobro::ESTADO_PROGRAMADO,
-                    'proximo_intento' => $proximo->toDateString(),
-                    'mensaje' => $transaccion->mensaje,
-                ])->save();
-
-                if ($cobro->esMensualidad() && $suscripcion->estado === Suscripcion::ESTADO_ACTIVA) {
-                    $suscripcion->forceFill(['estado' => Suscripcion::ESTADO_EN_MORA])->save();
-                    AuditoriaPagos::registrar('suscripcion', $suscripcion->id, 'en_mora', Suscripcion::ESTADO_ACTIVA, Suscripcion::ESTADO_EN_MORA, ['cobro_id' => $cobro->id]);
-                }
-            });
-
-            AuditoriaPagos::registrar('cobro', $cobro->id, 'rechazado_reintento', SuscripcionCobro::ESTADO_EN_PROCESO, SuscripcionCobro::ESTADO_PROGRAMADO, [
-                'intento' => $cobro->intentos, 'maximo' => $maximo, 'razon' => $transaccion->razon,
-                'mensaje' => $transaccion->mensaje, 'proximo_intento' => $proximo->toDateString(),
-            ]);
+        DB::transaction(function () use ($cobro, $transaccion, $suscripcion, $proximo, $nuevoEstado) {
+            $cobro->forceFill([
+                'estado' => $nuevoEstado,
+                'proximo_intento' => $proximo ? $proximo->toDateString() : null,
+                'mensaje' => $transaccion->mensaje ? mb_substr($transaccion->mensaje, 0, 255) : null,
+            ])->save();
 
             if ($cobro->esMensualidad()) {
-                $this->notificador->avisar($persona, 'No pudimos cobrar tu plan VitalFut', $persona->nombres.', no fue posible realizar el cobro de tu plan '
-                    .strtoupper($plan->nombre_plan).' por '.NotificadorPagos::pesos($cobro->monto).' (intento '.$cobro->intentos.' de '.$maximo.'). '
-                    .'Motivo: '.rtrim($transaccion->mensaje ?: 'el banco no autorizó el cobro', '.').'. '
-                    .'Volveremos a intentarlo el '.$proximo->toDateString().'. Revisa tu '.$this->textoTarjeta($suscripcion).'; '
-                    .'si los '.$maximo.' intentos fallan tu plan se dará de baja.');
+                $this->suspenderPlan($suscripcion, $cobro);
             }
+        });
 
-            return $cobro;
-        }
-
-        $this->cambiarEstadoCobro($cobro, SuscripcionCobro::ESTADO_FALLIDO, $transaccion->mensaje, [
-            'intento' => $cobro->intentos, 'razon' => $transaccion->razon,
+        AuditoriaPagos::registrar('cobro', $cobro->id, $agotado ? 'fallido' : 'rechazado_reintento', SuscripcionCobro::ESTADO_EN_PROCESO, $nuevoEstado, [
+            'intento' => $cobro->intentos, 'maximo' => $maximo, 'razon' => $transaccion->razon,
+            'mensaje' => $transaccion->mensaje, 'proximo_intento' => $proximo ? $proximo->toDateString() : null,
         ]);
 
+        $motivo = rtrim($transaccion->mensaje ?: 'el banco no autorizó el cobro', '.');
+
         if ($cobro->esMensualidad()) {
-            $this->darDeBaja($suscripcion, Suscripcion::BAJA_MORA, 'Cobro de la mensualidad '.$cobro->numero_ciclo.' rechazado '.$cobro->intentos.' veces');
-        } else {
+            $texto = $persona->nombres.', no fue posible realizar el cobro de tu plan '.strtoupper($plan->nombre_plan)
+                .' por '.NotificadorPagos::pesos($cobro->monto).' (intento '.$cobro->intentos.' de '.$maximo.'). '
+                .'Motivo: '.$motivo.'. Tu plan queda suspendido hasta que se registre el pago. ';
+
+            $texto .= $agotado
+                ? 'Ya no haremos más intentos automáticos. Para reactivarlo acércate a la sede o contáctanos; tu '
+                    .$this->textoTarjeta($suscripcion).' sigue inscrita.'
+                : 'Volveremos a intentarlo el '.$proximo->toDateString().'. Revisa tu '.$this->textoTarjeta($suscripcion)
+                    .' o acércate a la sede para pagar por otro medio.';
+
+            $this->notificador->avisar($persona, 'No pudimos cobrar tu plan VitalFut', $texto);
+        } elseif ($agotado) {
             $this->notificador->avisarAdmin('Cobro de '.$cobro->concepto.' fallido', 'No fue posible cobrar '.$cobro->concepto.' por '
                 .NotificadorPagos::pesos($cobro->monto).' a '.$persona->nombres.' '.$persona->apellidos.' (documento '.$persona->documento.') tras '
-                .$cobro->intentos.' intentos. El plan continúa activo; el cobro debe gestionarse manualmente.');
+                .$cobro->intentos.' intentos. El plan continúa activo; el cobro queda pendiente en el panel (Débito automático) '
+                .'para cobrarlo de nuevo o registrar el pago recibido en sede.');
             $this->liberarTokenSiTermino($suscripcion->fresh());
         }
 
         return $cobro;
     }
 
-    /** Cierra el periodo anterior y abre el per_plan del ciclo recién pagado. */
+    /**
+     * Sin pago no hay servicio: desactiva el periodo vigente y marca la mora.
+     * La tarjeta inscrita NO se elimina. El plan vuelve cuando el cobro se
+     * paga (abrirNuevoPeriodo).
+     */
+    private function suspenderPlan(Suscripcion $suscripcion, SuscripcionCobro $cobro): void
+    {
+        $suspendidos = PerPLanes::where('suscripcion_id', $suscripcion->id)
+            ->where('estado', PerPLanes::ESTADO_ACTIVO)
+            ->update(['estado' => 0]);
+
+        if ($suspendidos > 0) {
+            AuditoriaPagos::registrar('suscripcion', $suscripcion->id, 'plan_suspendido', null, null, [
+                'cobro_id' => $cobro->id, 'ciclo' => $cobro->numero_ciclo, 'intento' => $cobro->intentos,
+            ]);
+        }
+
+        if ($suscripcion->estado === Suscripcion::ESTADO_ACTIVA) {
+            $suscripcion->forceFill(['estado' => Suscripcion::ESTADO_EN_MORA])->save();
+            AuditoriaPagos::registrar('suscripcion', $suscripcion->id, 'en_mora', Suscripcion::ESTADO_ACTIVA, Suscripcion::ESTADO_EN_MORA, ['cobro_id' => $cobro->id]);
+        }
+    }
+
+    /* =====================================================================
+     | Gestión desde el panel: pago en sede y descuento
+     | ================================================================== */
+
+    /**
+     * Motivo por el que un cobro NO se puede gestionar desde el panel
+     * (cobrar con la tarjeta, recibir el pago o cambiarle el valor), o null
+     * si se puede.
+     *
+     * $exigirVencido: cobrar y recibir el pago solo aplican cuando la fecha
+     * ya llegó (no se adelantan cobros); el descuento sí se puede dejar listo
+     * antes.
+     */
+    public function motivoNoGestionable(?SuscripcionCobro $cobro, bool $exigirVencido = true): ?string
+    {
+        if (! $cobro || ! $cobro->suscripcion) {
+            return 'El cobro no existe.';
+        }
+
+        if ($cobro->estado === SuscripcionCobro::ESTADO_EN_PROCESO) {
+            return 'Hay un cobro enviado a la pasarela que aún no tiene respuesta. Espera a que se resuelva (unos minutos) para no cobrar dos veces.';
+        }
+
+        if (! $cobro->estaPendiente()) {
+            return 'Este cobro ya no está pendiente.';
+        }
+
+        if ($cobro->concepto !== SuscripcionCobro::CONCEPTO_MULTA && ! $cobro->suscripcion->esVigente()) {
+            return 'El débito automático ya no está vigente.';
+        }
+
+        if ($exigirVencido && ! $cobro->estaVencido()) {
+            return 'El cobro aún no está vencido: no se adelantan cobros.';
+        }
+
+        return null;
+    }
+
+    /**
+     * El cliente pagó por otro medio (efectivo, transferencia, datáfono): el
+     * cobro se da por pagado SIN pasar por la tarjeta y el ciclo continúa
+     * igual que con un cobro aprobado (periodo nuevo, factura y siguiente
+     * mensualidad programada).
+     *
+     * @throws \DomainException si el cobro no se puede pagar ahora
+     */
+    public function registrarPagoManual(SuscripcionCobro $cobro, string $medio, ?string $referencia, ?string $observacion, ?int $userId): SuscripcionCobro
+    {
+        if (! isset(SuscripcionCobro::MEDIOS_MANUALES[$medio])) {
+            throw new \DomainException('El medio de pago no es válido.');
+        }
+
+        // Mismo candado que el cobro con tarjeta: nunca los dos a la vez.
+        $candado = Cache::lock('pagos:cobro:'.$cobro->id, 180);
+
+        if (! $candado->get()) {
+            throw new \DomainException('Este cobro se está procesando en este momento. Inténtalo de nuevo en un minuto.');
+        }
+
+        try {
+            $cobro = SuscripcionCobro::with(['suscripcion.token', 'suscripcion.persona', 'suscripcion.plan'])->find($cobro->id);
+            $motivo = $this->motivoNoGestionable($cobro);
+
+            if ($motivo !== null) {
+                throw new \DomainException($motivo);
+            }
+
+            return $this->cobroAprobado($cobro, null, [
+                'medio' => $medio,
+                'referencia' => $referencia !== null && trim($referencia) !== '' ? mb_substr(trim($referencia), 0, 60) : null,
+                'observacion' => $observacion !== null && trim($observacion) !== '' ? mb_substr(trim($observacion), 0, 255) : null,
+                'user_id' => $userId,
+            ]);
+        } finally {
+            $candado->release();
+        }
+    }
+
+    /**
+     * Descuento sobre la mensualidad pendiente: cambia el valor de ESE cobro
+     * (el mes siguiente vuelve a su tarifa). Solo se puede bajar el valor;
+     * subirlo exigiría una nueva autorización del cliente. Pasar el valor
+     * original retira el descuento.
+     *
+     * @throws \DomainException si no se puede aplicar
+     */
+    public function aplicarDescuento(SuscripcionCobro $cobro, int $nuevoValor, ?string $motivo, ?int $userId): SuscripcionCobro
+    {
+        $candado = Cache::lock('pagos:cobro:'.$cobro->id, 180);
+
+        if (! $candado->get()) {
+            throw new \DomainException('Este cobro se está procesando en este momento. Inténtalo de nuevo en un minuto.');
+        }
+
+        try {
+            $cobro = SuscripcionCobro::with(['suscripcion.token', 'suscripcion.persona', 'suscripcion.plan'])->find($cobro->id);
+            $bloqueo = $this->motivoNoGestionable($cobro, false);
+
+            if ($bloqueo !== null) {
+                throw new \DomainException($bloqueo);
+            }
+
+            if (! $cobro->esMensualidad()) {
+                throw new \DomainException('El descuento solo aplica a mensualidades.');
+            }
+
+            $original = $cobro->valorSinDescuento();
+            $actual = (int) $cobro->monto;
+            $minimo = (int) config('pagos.cobro_minimo', 1000);
+
+            if ($nuevoValor > $original) {
+                throw new \DomainException('El valor no puede superar el de la mensualidad ('.NotificadorPagos::pesos($original).').');
+            }
+
+            if ($nuevoValor < $minimo) {
+                throw new \DomainException('El valor a cobrar no puede ser menor a '.NotificadorPagos::pesos($minimo).'.');
+            }
+
+            if ($nuevoValor === $actual) {
+                throw new \DomainException('El cobro ya tiene ese valor.');
+            }
+
+            $retira = $nuevoValor === $original;
+
+            $cobro->forceFill($retira ? [
+                'monto' => $original,
+                'monto_original' => null,
+                'descuento_motivo' => null,
+                'descuento_por' => null,
+                'descuento_at' => null,
+            ] : [
+                'monto' => $nuevoValor,
+                'monto_original' => $original,
+                'descuento_motivo' => $motivo !== null ? mb_substr(trim($motivo), 0, 255) : null,
+                'descuento_por' => $userId,
+                'descuento_at' => Carbon::now(),
+            ])->save();
+
+            AuditoriaPagos::registrar('cobro', $cobro->id, $retira ? 'descuento_retirado' : 'descuento_aplicado', null, null, [
+                'ciclo' => $cobro->numero_ciclo,
+                'valor_original' => $original,
+                'valor_anterior' => $actual,
+                'valor_nuevo' => $nuevoValor,
+                'descuento' => $original - $nuevoValor,
+                'porcentaje' => round(($original - $nuevoValor) * 100 / $original, 1),
+                'motivo' => $motivo,
+            ]);
+
+            if (! $retira) {
+                $persona = $cobro->suscripcion->persona;
+                $this->notificador->avisar($persona, 'Descuento en tu próximo cobro VitalFut', $persona->nombres.', aplicamos un descuento a la mensualidad '
+                    .'de tu plan '.strtoupper($cobro->suscripcion->plan->nombre_plan).' del '.$cobro->fecha_programada->toDateString().': pagarás '
+                    .NotificadorPagos::pesos($nuevoValor).' en vez de '.NotificadorPagos::pesos($original).'. Los meses siguientes vuelven a su valor habitual.');
+            }
+
+            return $cobro;
+        } finally {
+            $candado->release();
+        }
+    }
+
+    /**
+     * Cierra el periodo anterior y abre el per_plan del ciclo recién pagado.
+     *
+     * El periodo conserva sus fechas originales aunque se pague tarde (los
+     * días de mora no se reponen). Excepción: si se paga cuando ese mes ya
+     * pasó completo, el periodo arranca el día del pago y el día de cobro se
+     * mueve a esa fecha; de otro modo se vendería un mes ya vencido y la
+     * mensualidad siguiente quedaría exigible de inmediato.
+     */
     private function abrirNuevoPeriodo(Suscripcion $suscripcion, SuscripcionCobro $cobro): PerPLanes
     {
+        $hoy = Carbon::today();
+
+        if ($cobro->periodo_hasta && $hoy->gte($cobro->periodo_hasta)) {
+            $original = [
+                'periodo_desde' => optional($cobro->periodo_desde)->toDateString(),
+                'periodo_hasta' => $cobro->periodo_hasta->toDateString(),
+            ];
+
+            $cobro->forceFill([
+                'periodo_desde' => $hoy->toDateString(),
+                'periodo_hasta' => $this->sumarMes($hoy, $hoy->day)->toDateString(),
+            ])->save();
+
+            $suscripcion->dia_cobro = $hoy->day;
+
+            AuditoriaPagos::registrar('cobro', $cobro->id, 'periodo_reiniciado', null, null, $original + [
+                'nuevo_desde' => $cobro->periodo_desde->toDateString(),
+                'nuevo_hasta' => $cobro->periodo_hasta->toDateString(),
+            ]);
+        }
+
         PerPLanes::where('suscripcion_id', $suscripcion->id)
             ->where('estado', PerPLanes::ESTADO_ACTIVO)
             ->update(['estado' => 0]);
@@ -584,7 +836,8 @@ class SuscripcionService
 
     /**
      * Baja inmediata: corta el servicio, anula cobros pendientes e invalida
-     * el token (mora o decisión administrativa).
+     * el token. Es una decisión administrativa (panel); un cobro rechazado
+     * nunca llega aquí por sí solo.
      */
     public function darDeBaja(Suscripcion $suscripcion, string $motivo, ?string $observacion = null, ?int $userId = null): Suscripcion
     {
@@ -600,9 +853,10 @@ class SuscripcionService
                 'cancelada_por' => $userId ?: $suscripcion->cancelada_por,
             ])->save();
 
+            // Lo que seguía pendiente (programado o con los reintentos agotados) ya no se cobra.
             SuscripcionCobro::where('suscripcion_id', $suscripcion->id)
-                ->where('estado', SuscripcionCobro::ESTADO_PROGRAMADO)
-                ->update(['estado' => SuscripcionCobro::ESTADO_CANCELADO, 'mensaje' => 'Suscripción dada de baja']);
+                ->whereIn('estado', SuscripcionCobro::ESTADOS_PENDIENTES)
+                ->update(['estado' => SuscripcionCobro::ESTADO_CANCELADO, 'proximo_intento' => null, 'mensaje' => 'Suscripción dada de baja']);
 
             PerPLanes::where('suscripcion_id', $suscripcion->id)
                 ->where('estado', PerPLanes::ESTADO_ACTIVO)
@@ -619,12 +873,9 @@ class SuscripcionService
 
         $persona = $suscripcion->persona;
         $plan = $suscripcion->plan;
-        $texto = $motivo === Suscripcion::BAJA_MORA
-            ? $persona->nombres.', después de '.config('pagos.reintentos_max', 3).' intentos no fue posible cobrar tu plan '.strtoupper($plan->nombre_plan)
-                .'. El plan fue dado de baja y eliminamos los datos de tu tarjeta. Puedes inscribirte de nuevo cuando quieras.'
-            : $persona->nombres.', tu plan '.strtoupper($plan->nombre_plan).' con débito automático fue dado de baja y eliminamos los datos de tu tarjeta. No se harán más cobros.';
 
-        $this->notificador->avisar($persona, 'Baja de tu plan VitalFut', $texto);
+        $this->notificador->avisar($persona, 'Baja de tu plan VitalFut', $persona->nombres.', tu plan '.strtoupper($plan->nombre_plan)
+            .' con débito automático fue dado de baja y eliminamos los datos de tu tarjeta. No se harán más cobros.');
 
         return $suscripcion;
     }
@@ -634,6 +885,10 @@ class SuscripcionService
      * política de preaviso / permanencia: se cobran las mensualidades
      * anteriores a la fecha efectiva y el servicio va hasta el final del
      * último periodo pagado.
+     *
+     * Con una mensualidad en mora (plan suspendido): sin preaviso se anula y
+     * el débito termina; con preaviso sigue debiéndose y se puede cobrar o
+     * recibir hasta la fecha efectiva (después la cierra finalizarVencidas).
      *
      * @return array resultado de PoliticaCancelacion::evaluar
      */
@@ -646,7 +901,7 @@ class SuscripcionService
         $evaluacion = $this->politica->evaluar($suscripcion, null, $sinPreaviso);
         $anterior = $suscripcion->estado;
 
-        DB::transaction(function () use ($suscripcion, $evaluacion, $observacion, $userId, $motivo) {
+        DB::transaction(function () use ($suscripcion, $evaluacion, $sinPreaviso, $observacion, $userId, $motivo) {
             $suscripcion->forceFill([
                 'estado' => Suscripcion::ESTADO_CANCELACION_PROGRAMADA,
                 'cancelacion_solicitada_at' => Carbon::now(),
@@ -659,12 +914,18 @@ class SuscripcionService
 
             $pendiente = SuscripcionCobro::where('suscripcion_id', $suscripcion->id)
                 ->where('concepto', SuscripcionCobro::CONCEPTO_MENSUALIDAD)
-                ->where('estado', SuscripcionCobro::ESTADO_PROGRAMADO)
+                ->whereIn('estado', SuscripcionCobro::ESTADOS_PENDIENTES)
+                ->orderByDesc('numero_ciclo')
                 ->first();
 
-            // La mensualidad que cae en o después de la fecha efectiva ya no se cobra.
-            if ($pendiente && $pendiente->fecha_programada->gte($evaluacion['fecha_efectiva'])) {
-                $pendiente->forceFill(['estado' => SuscripcionCobro::ESTADO_CANCELADO, 'mensaje' => 'Cancelación de la suscripción'])->save();
+            // La mensualidad que cae en o después de la fecha efectiva ya no se
+            // cobra. Sin preaviso tampoco la que está vencida y sin pagar.
+            if ($pendiente && ($sinPreaviso || $pendiente->fecha_programada->gte($evaluacion['fecha_efectiva']))) {
+                $pendiente->forceFill([
+                    'estado' => SuscripcionCobro::ESTADO_CANCELADO,
+                    'proximo_intento' => null,
+                    'mensaje' => 'Cancelación de la suscripción',
+                ])->save();
                 $this->cerrarCobros($suscripcion, $suscripcion->proximo_cobro ?: Carbon::today());
             }
 
@@ -693,11 +954,19 @@ class SuscripcionService
 
         $suscripcion = $suscripcion->fresh();
         $persona = $suscripcion->persona;
+
+        if ($suscripcion->proximo_cobro) {
+            $detalle = $suscripcion->proximo_cobro->lt(Carbon::today())
+                ? 'Sigue pendiente la mensualidad del '.$suscripcion->proximo_cobro->toDateString().', que corresponde al preaviso de '.$evaluacion['preaviso_dias'].' días.'
+                : 'Por el preaviso de '.$evaluacion['preaviso_dias'].' días se realizará todavía el cobro programado para el '.$suscripcion->proximo_cobro->toDateString().'.';
+        } elseif ($suscripcion->fecha_fin && $suscripcion->fecha_fin->gte(Carbon::today())) {
+            $detalle = 'No se realizarán más cobros y podrás entrenar hasta el '.$suscripcion->fecha_fin->toDateString().'.';
+        } else {
+            $detalle = 'No se realizarán más cobros.';
+        }
+
         $this->notificador->avisar($persona, 'Cancelación de tu débito automático VitalFut', $persona->nombres.', registramos la cancelación de tu plan '
-            .strtoupper($suscripcion->plan->nombre_plan).'. '
-            .($suscripcion->proximo_cobro
-                ? 'Por el preaviso de '.$evaluacion['preaviso_dias'].' días se realizará todavía el cobro programado para el '.$suscripcion->proximo_cobro->toDateString().'.'
-                : 'No se realizarán más cobros y podrás entrenar hasta el '.optional($suscripcion->fecha_fin)->toDateString().'.'));
+            .strtoupper($suscripcion->plan->nombre_plan).'. '.$detalle);
 
         $this->liberarTokenSiTermino($suscripcion);
 
@@ -707,6 +976,10 @@ class SuscripcionService
     /**
      * Cierra las suscripciones cuyo servicio ya terminó (último mes del plan
      * o cancelación en firme) y da de baja sus tokens.
+     *
+     * También las cancelaciones con preaviso cuya fecha efectiva ya llegó y
+     * que tienen la mensualidad del preaviso sin pagar con los cobros
+     * automáticos agotados: no hay nada más que esperar.
      */
     public function finalizarVencidas(?Carbon $hoy = null): int
     {
@@ -719,16 +992,30 @@ class SuscripcionService
             ->whereDate('fecha_fin', '<', $hoy)
             ->get();
 
-        foreach ($vencidas as $suscripcion) {
+        $canceladasSinPago = Suscripcion::where('estado', Suscripcion::ESTADO_CANCELACION_PROGRAMADA)
+            ->whereNotNull('proximo_cobro')
+            ->whereDate('cancelacion_efectiva', '<=', $hoy)
+            ->whereHas('cobros', function ($q) {
+                $q->where('concepto', SuscripcionCobro::CONCEPTO_MENSUALIDAD)->where('estado', SuscripcionCobro::ESTADO_FALLIDO);
+            })
+            ->whereDoesntHave('cobros', function ($q) {
+                $q->where('estado', SuscripcionCobro::ESTADO_EN_PROCESO);
+            })
+            ->get();
+
+        foreach ($vencidas->merge($canceladasSinPago) as $suscripcion) {
             $anterior = $suscripcion->estado;
+            $sinPago = $suscripcion->proximo_cobro !== null;
             $nuevo = $anterior === Suscripcion::ESTADO_CANCELACION_PROGRAMADA
                 ? Suscripcion::ESTADO_CANCELADA
                 : Suscripcion::ESTADO_FINALIZADA;
 
-            DB::transaction(function () use ($suscripcion, $nuevo) {
+            DB::transaction(function () use ($suscripcion, $nuevo, $sinPago, $hoy) {
                 $suscripcion->forceFill([
                     'estado' => $nuevo,
                     'motivo_baja' => $suscripcion->motivo_baja ?: Suscripcion::BAJA_FIN_PLAN,
+                    'proximo_cobro' => null,
+                    'fecha_fin' => $sinPago ? $hoy : $suscripcion->fecha_fin,
                 ])->save();
 
                 PerPLanes::where('suscripcion_id', $suscripcion->id)
@@ -736,11 +1023,14 @@ class SuscripcionService
                     ->update(['estado' => 0]);
 
                 SuscripcionCobro::where('suscripcion_id', $suscripcion->id)
-                    ->where('estado', SuscripcionCobro::ESTADO_PROGRAMADO)
-                    ->update(['estado' => SuscripcionCobro::ESTADO_CANCELADO, 'mensaje' => 'Suscripción terminada']);
+                    ->whereIn('estado', SuscripcionCobro::ESTADOS_PENDIENTES)
+                    ->update(['estado' => SuscripcionCobro::ESTADO_CANCELADO, 'proximo_intento' => null, 'mensaje' => 'Suscripción terminada']);
             });
 
-            AuditoriaPagos::registrar('suscripcion', $suscripcion->id, 'terminada', $anterior, $nuevo, ['fecha_fin' => $suscripcion->fecha_fin->toDateString()]);
+            AuditoriaPagos::registrar('suscripcion', $suscripcion->id, 'terminada', $anterior, $nuevo, [
+                'fecha_fin' => $suscripcion->fecha_fin->toDateString(),
+                'mensualidad_sin_pagar' => $sinPago,
+            ]);
 
             if ($suscripcion->token) {
                 $this->invalidarToken($suscripcion->token, 'Fin de la suscripción');
@@ -757,9 +1047,12 @@ class SuscripcionService
      * ahora, o null si se puede.
      *
      * Congelar corre la fecha del próximo cobro. Si ese cobro ya está en
-     * marcha (rechazado y en reintento, o enviado y sin respuesta) no se
-     * puede mover, y si hay una cancelación registrada el corrimiento
-     * cambiaría qué cobros caen antes de la fecha efectiva.
+     * marcha (rechazado y sin pagar, o enviado y sin respuesta) no se puede
+     * mover, y si hay una cancelación registrada el corrimiento cambiaría qué
+     * cobros caen antes de la fecha efectiva.
+     *
+     * En mora el plan ya está suspendido (per_plan inactivo), así que la
+     * congelación normalmente ni lo encuentra; esto es la segunda barrera.
      */
     public function motivoNoCongelable(Suscripcion $suscripcion): ?string
     {
@@ -772,9 +1065,10 @@ class SuscripcionService
             ->where(function ($q) {
                 $q->where('estado', SuscripcionCobro::ESTADO_EN_PROCESO)
                     ->orWhere(function ($q2) {
-                        $q2->where('estado', SuscripcionCobro::ESTADO_PROGRAMADO)->where('intentos', '>', 0);
+                        $q2->whereIn('estado', SuscripcionCobro::ESTADOS_PENDIENTES)->where('intentos', '>', 0);
                     });
             })
+            ->orderByRaw("estado = 'en_proceso' desc")
             ->first();
 
         if ($enCurso && $enCurso->estado === SuscripcionCobro::ESTADO_EN_PROCESO) {
@@ -782,7 +1076,7 @@ class SuscripcionService
         }
 
         if ($enCurso || $suscripcion->estado === Suscripcion::ESTADO_EN_MORA) {
-            return 'tiene un cobro rechazado en reintento (mora)';
+            return 'tiene un cobro rechazado sin pagar (mora)';
         }
 
         if ($suscripcion->estado === Suscripcion::ESTADO_CANCELACION_PROGRAMADA && $suscripcion->proximo_cobro !== null) {

@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 /**
  * Rastro de auditoría de pagos. Solo se insertan filas; no se editan ni
@@ -23,4 +24,10 @@ class PagoAuditoria extends Model
         'detalle' => 'array',
         'created_at' => 'datetime',
     ];
+
+    /** Usuario del panel que hizo la acción (NULL en las automáticas). */
+    public function usuario(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'user_id');
+    }
 }

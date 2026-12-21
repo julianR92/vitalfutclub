@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Api;
 
+use Carbon\Carbon;
 use Illuminate\Validation\Rule;
 
 /**
@@ -12,8 +13,16 @@ class CrearOrdenRequest extends ApiFormRequest
 {
     const SOLO_LETRAS = '/^[\pL\s\'\.\-]+$/u';
 
+    /** Un pago único puede empezar hoy o, como máximo, este número de meses después. */
+    const MESES_MAX_INICIO = 1;
+
     public function rules(): array
     {
+        // Mes calendario sin desbordar (31 de enero + 1 mes = 28 de febrero),
+        // igual que `sumarMeses` en la landing.
+        $hoy = Carbon::today();
+        $limiteInicio = $hoy->copy()->addMonthsNoOverflow(self::MESES_MAX_INICIO);
+
         return [
             'plan_id' => ['required', 'integer', 'min:1'],
             'documento' => ['required', 'string', 'regex:/^[0-9]{5,15}$/'],
@@ -30,7 +39,11 @@ class CrearOrdenRequest extends ApiFormRequest
 
             'incluir_seguro' => ['nullable', 'boolean'],
             // Solo pago único; el débito automático inicia el día del pago.
-            'fecha_inicio' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:today', 'before_or_equal:+60 days'],
+            'fecha_inicio' => [
+                'nullable', 'date_format:Y-m-d',
+                'after_or_equal:'.$hoy->toDateString(),
+                'before_or_equal:'.$limiteInicio->toDateString(),
+            ],
 
             'acepta_terminos' => ['required', 'boolean'],
             'acepta_tratamiento_datos' => ['required', 'boolean'],
@@ -50,7 +63,7 @@ class CrearOrdenRequest extends ApiFormRequest
             'cliente.telefono.regex' => 'El teléfono debe tener entre 7 y 12 números',
             'cliente.fecha_nacimiento.date_format' => 'La fecha de nacimiento debe tener el formato AAAA-MM-DD',
             'fecha_inicio.after_or_equal' => 'La fecha de inicio debe ser hoy o posterior',
-            'fecha_inicio.before_or_equal' => 'La fecha de inicio no puede ser mayor a 60 días',
+            'fecha_inicio.before_or_equal' => 'La fecha de inicio no puede ser posterior a un mes desde hoy',
             'tipo_doc.in' => 'El tipo de documento no es válido',
         ];
     }

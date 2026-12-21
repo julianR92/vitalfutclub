@@ -79,9 +79,10 @@ class PanelSuscripcionesTest extends TestCase
         $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()
             ->assertSee('Visa terminada en 1111')
             ->assertSee('Cobro con tarjeta inscrita')
-            ->assertSee('activada')
+            ->assertSee('Débito activado')
             ->assertDontSee('tok_');
         $this->get(route('pagos.index'))->assertOk()->assertSee('aprobada');
+        $this->get(route('suscripciones.auditoria', ['origen' => 'todos']))->assertOk()->assertSee('1090555666')->assertDontSee('tok_');
 
         // La web envió "CC": se guarda con la misma etiqueta que usa el panel.
         $this->assertDatabaseHas('personas', ['documento' => '1090555666', 'tipo_doc' => 'Cedula de ciudadanía']);
@@ -116,11 +117,17 @@ class PanelSuscripcionesTest extends TestCase
         Sanctum::actingAs($this->crearUsuario($rol));
 
         $this->get(route('suscripciones.show', $this->suscripcion))->assertStatus(403);
+        $this->get(route('suscripciones.auditoria'))->assertStatus(403);
         $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertStatus(403);
+        // Recibir un pago y dar un descuento también mueven dinero.
+        $this->post(route('suscripciones.pagos-en-sede', $this->suscripcion), ['cobro_id' => $cobro->id, 'medio' => 'efectivo'])->assertStatus(403);
+        $this->post(route('suscripciones.cobros.descuento', $cobro), ['tipo' => 'porcentaje', 'cantidad' => 50, 'motivo' => 'Sin permiso'])->assertStatus(403);
 
         $this->assertCount($cobrosEnviados, $this->p2pCobros, 'no se debe enviar ningún cobro a la pasarela');
         $this->assertSame(SuscripcionCobro::ESTADO_PROGRAMADO, $cobro->fresh()->estado);
         $this->assertSame(0, (int) $cobro->fresh()->intentos);
+        $this->assertSame(129900, $cobro->fresh()->monto);
+        $this->assertNull($cobro->fresh()->medio_pago);
     }
 
     public function rolesSinAccesoAlDebito(): array
@@ -174,6 +181,267 @@ class PanelSuscripcionesTest extends TestCase
         $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertSessionHas('success');
         $this->assertSame('aprobado', $cobro->fresh()->estado);
         $this->assertSame(129900, $this->p2pCobros[1]['total']);
+    }
+
+    /** Mensualidad 2 (10 de febrero, $129.900). */
+    private function mensualidadDos(): SuscripcionCobro
+    {
+        return SuscripcionCobro::where('suscripcion_id', $this->suscripcion->id)
+            ->where('concepto', 'mensualidad')->where('numero_ciclo', 2)->firstOrFail();
+    }
+
+    /** Corre el cron de cobros en cada fecha con la tarjeta rechazando. */
+    private function rechazarEn(array $fechas): void
+    {
+        $this->p2pColaCobros = array_fill(0, count($fechas), 'REJECTED');
+
+        foreach ($fechas as $fecha) {
+            Carbon::setTestNow(Carbon::parse($fecha.' 06:00:00', 'America/Bogota'));
+            $this->artisan('suscripciones:cobrar');
+        }
+    }
+
+    public function test_el_admin_cobra_desde_el_panel_un_cobro_con_los_reintentos_agotados(): void
+    {
+        $this->rechazarEn(['2027-02-10', '2027-02-13', '2027-02-16']);
+        $cobro = $this->mensualidadDos();
+        $this->assertSame('fallido', $cobro->estado);
+        $this->assertSame(Suscripcion::ESTADO_EN_MORA, $this->suscripcion->fresh()->estado);
+
+        Carbon::setTestNow(Carbon::parse('2027-02-20 11:00:00', 'America/Bogota'));
+        Sanctum::actingAs($this->admin);
+
+        // El detalle avisa la suspensión y sigue ofreciendo cobrar y recibir el pago.
+        $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()
+            ->assertSee('el cliente no puede ingresar a clases')
+            ->assertSee('Ya no hay intentos automáticos')
+            ->assertSee('data-concepto="mensualidad"', false)
+            ->assertSee('data-intentos="3"', false)
+            ->assertSee('id="form-pago-sede"', false)
+            ->assertSee('id="form-descuento"', false);
+
+        // La tarjeta sigue sin fondos: no hay baja ni se elimina la tarjeta.
+        $this->p2pColaCobros = ['REJECTED'];
+        $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertSessionHas('error');
+        $this->assertSame('fallido', $cobro->fresh()->estado);
+        $this->assertSame(4, $cobro->fresh()->intentos);
+        $this->assertSame(Suscripcion::ESTADO_EN_MORA, $this->suscripcion->fresh()->estado);
+        $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado);
+
+        // El cliente fondea la tarjeta y el admin cobra de nuevo.
+        $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertSessionHas('success');
+
+        $this->suscripcion->refresh();
+        $this->assertSame('aprobado', $cobro->fresh()->estado);
+        $this->assertSame(Suscripcion::ESTADO_ACTIVA, $this->suscripcion->estado);
+        $this->assertSame('2027-03-10', $this->suscripcion->proximo_cobro->toDateString(), 'conserva la fecha original');
+        $this->assertSame(1, PerPLanes::where('suscripcion_id', $this->suscripcion->id)->where('estado', 1)->count());
+
+        // Queda quién lanzó cada cobro.
+        $this->assertSame(2, \App\Models\PagoAuditoria::where('entidad_tipo', 'cobro')->where('entidad_id', $cobro->id)
+            ->where('evento', 'intento_enviado')->where('origen', 'admin')->where('user_id', $this->admin->id)->count());
+    }
+
+    public function test_el_admin_recibe_un_pago_en_sede_y_pasa_a_la_siguiente_cuota(): void
+    {
+        $cobro = $this->mensualidadDos();
+        Sanctum::actingAs($this->admin);
+
+        // Antes del vencimiento no se recibe (no se adelantan cobros) ni se ofrece el formulario.
+        $this->post(route('suscripciones.pagos-en-sede', $this->suscripcion), ['cobro_id' => $cobro->id, 'medio' => 'efectivo'])
+            ->assertSessionHas('error');
+        $this->assertSame('programado', $cobro->fresh()->estado);
+        $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()->assertDontSee('id="form-pago-sede"', false);
+
+        // El día del cobro la tarjeta es rechazada: plan suspendido.
+        $this->rechazarEn(['2027-02-10']);
+        $this->assertSame(0, PerPLanes::where('suscripcion_id', $this->suscripcion->id)->where('estado', 1)->count());
+        $cobrosEnviados = count($this->p2pCobros);
+
+        Carbon::setTestNow(Carbon::parse('2027-02-11 16:00:00', 'America/Bogota'));
+        Sanctum::actingAs($this->admin);
+        $ruta = route('suscripciones.pagos-en-sede', $this->suscripcion);
+
+        // Validaciones.
+        $this->post($ruta, ['cobro_id' => $cobro->id, 'medio' => 'cheque'])->assertSessionHasErrors('medio');
+        $this->post($ruta, ['cobro_id' => $cobro->id, 'medio' => 'otro'])->assertSessionHasErrors('observacion');
+        $this->post($ruta, ['cobro_id' => 999999, 'medio' => 'efectivo'])->assertSessionHasErrors('cobro_id');
+        $this->assertSame('programado', $cobro->fresh()->estado);
+
+        $this->post($ruta, ['cobro_id' => $cobro->id, 'medio' => 'efectivo', 'referencia' => 'R-0045', 'observacion' => 'Pagó la mamá'])
+            ->assertSessionHas('success');
+
+        $cobro->refresh();
+        $this->suscripcion->refresh();
+        $this->assertSame('aprobado', $cobro->estado);
+        $this->assertSame('efectivo', $cobro->medio_pago);
+        $this->assertSame('R-0045', $cobro->pago_referencia);
+        $this->assertSame('Pagó la mamá', $cobro->pago_observacion);
+        $this->assertSame($this->admin->id, (int) $cobro->pago_registrado_por);
+        $this->assertNull($cobro->transaccion_id);
+        $this->assertCount($cobrosEnviados, $this->p2pCobros, 'recibir el pago no cobra la tarjeta');
+
+        // Plan activo con el periodo original, factura y siguiente cuota programada.
+        $this->assertSame(Suscripcion::ESTADO_ACTIVA, $this->suscripcion->estado);
+        $this->assertSame(2, $this->suscripcion->ciclo_actual);
+        $this->assertSame('2027-03-10', $this->suscripcion->proximo_cobro->toDateString());
+        $periodo = PerPLanes::where('suscripcion_id', $this->suscripcion->id)->where('estado', 1)->firstOrFail();
+        $this->assertSame('2027-02-10', (string) $periodo->fecha_inicio);
+        $this->assertSame('2027-03-10', (string) $periodo->fecha_fin);
+        $this->assertEquals(129900, $periodo->total_plan);
+        $this->assertSame(1, \App\Models\Factura::where('per_plan_id', $periodo->id)->count());
+        $siguiente = SuscripcionCobro::where('suscripcion_id', $this->suscripcion->id)->where('concepto', 'mensualidad')->where('numero_ciclo', 3)->firstOrFail();
+        $this->assertSame('programado', $siguiente->estado);
+        $this->assertSame('2027-03-10', $siguiente->fecha_programada->toDateString());
+        $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado);
+
+        $this->assertDatabaseHas('pagos_auditoria', [
+            'entidad_tipo' => 'cobro', 'entidad_id' => $cobro->id, 'evento' => 'pago_manual',
+            'origen' => 'admin', 'user_id' => $this->admin->id,
+        ]);
+
+        // No se puede registrar dos veces, ni el cron vuelve a cobrar esa cuota.
+        $this->post($ruta, ['cobro_id' => $cobro->id, 'medio' => 'efectivo'])->assertSessionHas('error');
+        Carbon::setTestNow(Carbon::parse('2027-02-13 06:00:00', 'America/Bogota'));
+        $this->artisan('suscripciones:cobrar');
+        $this->assertCount($cobrosEnviados, $this->p2pCobros);
+
+        // El detalle muestra cómo se pagó y quién lo registró.
+        Sanctum::actingAs($this->admin);
+        $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()
+            ->assertSee('Pago en sede:')->assertSee('R-0045')->assertSee('Pago recibido en sede')
+            ->assertDontSee('el cliente no puede ingresar a clases');
+    }
+
+    public function test_no_se_recibe_un_pago_de_un_cobro_de_otro_debito_ni_con_un_cobro_en_la_pasarela(): void
+    {
+        $cobro = $this->mensualidadDos();
+
+        // Cobro enviado a la pasarela sin respuesta: recibir el pago podría duplicarlo.
+        $this->p2pCobroSinRespuesta = true;
+        Carbon::setTestNow(Carbon::parse('2027-02-10 06:00:00', 'America/Bogota'));
+        $this->artisan('suscripciones:cobrar');
+        $this->p2pCobroSinRespuesta = false;
+        $this->assertSame('en_proceso', $cobro->fresh()->estado);
+
+        Sanctum::actingAs($this->admin);
+        $this->post(route('suscripciones.pagos-en-sede', $this->suscripcion), ['cobro_id' => $cobro->id, 'medio' => 'efectivo'])
+            ->assertSessionHas('error');
+        $this->post(route('suscripciones.cobros.descuento', $cobro), ['tipo' => 'porcentaje', 'cantidad' => 10, 'motivo' => 'Promo tardía'])
+            ->assertSessionHas('error');
+
+        $this->assertSame('en_proceso', $cobro->fresh()->estado);
+        $this->assertSame(129900, $cobro->fresh()->monto);
+        $this->assertNull($cobro->fresh()->medio_pago);
+    }
+
+    public function test_el_admin_aplica_un_descuento_al_siguiente_cobro_y_solo_a_ese(): void
+    {
+        $cobro = $this->mensualidadDos();
+        Sanctum::actingAs($this->admin);
+        $ruta = route('suscripciones.cobros.descuento', $cobro);
+
+        // El formulario se ofrece desde antes del vencimiento.
+        $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()
+            ->assertSee('id="form-descuento"', false)->assertSee('data-original="129900"', false);
+
+        // Validaciones: motivo obligatorio, sin decimales, sin subir el precio ni dejarlo en cero.
+        $this->post($ruta, ['tipo' => 'porcentaje', 'cantidad' => 20])->assertSessionHasErrors('motivo');
+        $this->post($ruta, ['tipo' => 'valor', 'cantidad' => '20000.5', 'motivo' => 'Promo febrero'])->assertSessionHasErrors('cantidad');
+        $this->post($ruta, ['tipo' => 'porcentaje', 'cantidad' => 100, 'motivo' => 'Promo febrero'])->assertSessionHas('error');
+        $this->post($ruta, ['tipo' => 'valor', 'cantidad' => 129900, 'motivo' => 'Promo febrero'])->assertSessionHas('error');
+        $this->assertSame(129900, $cobro->fresh()->monto);
+        $this->assertNull($cobro->fresh()->monto_original);
+
+        // 20 % de descuento.
+        $this->post($ruta, ['tipo' => 'porcentaje', 'cantidad' => 20, 'motivo' => 'Promo febrero'])->assertSessionHas('success');
+
+        $cobro->refresh();
+        $this->assertSame(103920, $cobro->monto);
+        $this->assertSame(129900, $cobro->monto_original);
+        $this->assertSame('Promo febrero', $cobro->descuento_motivo);
+        $this->assertSame($this->admin->id, (int) $cobro->descuento_por);
+        $this->assertNotNull($cobro->descuento_at);
+        $this->assertDatabaseHas('pagos_auditoria', [
+            'entidad_tipo' => 'cobro', 'entidad_id' => $cobro->id, 'evento' => 'descuento_aplicado',
+            'origen' => 'admin', 'user_id' => $this->admin->id,
+        ]);
+        Mail::assertQueued(\App\Mail\Notificaciones::class, function ($correo) {
+            return strpos((string) $correo->detalleCorreo['mensaje'], 'pagarás $103.920 en vez de $129.900') !== false;
+        });
+
+        // Cambiarlo a un valor fijo parte del precio original, no del ya rebajado.
+        // El formulario envía los pesos con formato colombiano ("$ 30.000").
+        $this->post($ruta, ['tipo' => 'valor', 'cantidad' => '$ 30.000', 'motivo' => 'Convenio empresa'])->assertSessionHas('success');
+        $this->assertSame(99900, $cobro->fresh()->monto);
+        $this->assertSame(129900, $cobro->fresh()->monto_original);
+
+        // El día del cobro se cobra el valor con descuento...
+        Carbon::setTestNow(Carbon::parse('2027-02-10 06:00:00', 'America/Bogota'));
+        $this->artisan('suscripciones:cobrar');
+        $this->assertSame(99900, $this->p2pCobros[1]['total']);
+        $this->assertSame('aprobado', $cobro->fresh()->estado);
+        $this->assertEquals(99900, PerPLanes::where('suscripcion_id', $this->suscripcion->id)->where('estado', 1)->value('total_plan'));
+
+        // ...y el mes siguiente vuelve a su tarifa.
+        $siguiente = SuscripcionCobro::where('suscripcion_id', $this->suscripcion->id)->where('concepto', 'mensualidad')->where('numero_ciclo', 3)->firstOrFail();
+        $this->assertSame(129900, $siguiente->monto);
+        $this->assertNull($siguiente->monto_original);
+
+        // Un cobro ya pagado no admite descuento.
+        Sanctum::actingAs($this->admin);
+        $this->post($ruta, ['tipo' => 'porcentaje', 'cantidad' => 10, 'motivo' => 'Fuera de tiempo'])->assertSessionHas('error');
+        $this->assertSame(99900, $cobro->fresh()->monto);
+    }
+
+    public function test_el_admin_puede_retirar_el_descuento(): void
+    {
+        $cobro = $this->mensualidadDos();
+        Sanctum::actingAs($this->admin);
+        $ruta = route('suscripciones.cobros.descuento', $cobro);
+
+        $this->post($ruta, ['tipo' => 'valor', 'cantidad' => 29900, 'motivo' => 'Promo amigos'])->assertSessionHas('success');
+        $this->assertSame(100000, $cobro->fresh()->monto);
+        $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()->assertSee('Promo amigos')->assertSee('Quitar el descuento');
+
+        $this->post($ruta, ['tipo' => 'quitar'])->assertSessionHas('success');
+
+        $cobro->refresh();
+        $this->assertSame(129900, $cobro->monto);
+        $this->assertNull($cobro->monto_original);
+        $this->assertNull($cobro->descuento_motivo);
+        $this->assertNull($cobro->descuento_por);
+        $this->assertDatabaseHas('pagos_auditoria', ['entidad_id' => $cobro->id, 'evento' => 'descuento_retirado', 'user_id' => $this->admin->id]);
+    }
+
+    public function test_la_auditoria_muestra_quien_hizo_cada_accion_y_se_puede_filtrar(): void
+    {
+        $cobro = $this->mensualidadDos();
+        Sanctum::actingAs($this->admin);
+        $this->post(route('suscripciones.cobros.descuento', $cobro), ['tipo' => 'porcentaje', 'cantidad' => 10, 'motivo' => 'Promo aniversario'])
+            ->assertSessionHas('success');
+
+        // Por defecto: acciones de los usuarios del panel, con nombre y cliente.
+        $this->get(route('suscripciones.auditoria'))->assertOk()
+            ->assertSee('Promo aniversario')
+            ->assertSee($this->admin->name)
+            ->assertSee($this->admin->email)
+            ->assertSee('1090555666')
+            ->assertSee('débito #'.$this->suscripcion->id);
+
+        // Filtros: por usuario, por acción, por origen, por fecha y por débito.
+        $otro = $this->crearUsuario(User::ROL_ADMIN);
+        Sanctum::actingAs($this->admin);
+        $this->get(route('suscripciones.auditoria', ['usuario' => $otro->id]))->assertOk()->assertDontSee('Promo aniversario');
+        $this->get(route('suscripciones.auditoria', ['usuario' => $this->admin->id, 'evento' => 'descuento_aplicado']))->assertOk()->assertSee('Promo aniversario');
+        $this->get(route('suscripciones.auditoria', ['evento' => 'pago_manual']))->assertOk()->assertDontSee('Promo aniversario');
+        $this->get(route('suscripciones.auditoria', ['origen' => 'cron']))->assertOk()->assertDontSee('Promo aniversario');
+        $this->get(route('suscripciones.auditoria', ['origen' => 'todos', 'suscripcion' => $this->suscripcion->id]))->assertOk()
+            ->assertSee('Promo aniversario')->assertSee('Débito activado');
+        $this->get(route('suscripciones.auditoria', ['desde' => '2027-01-11']))->assertOk()->assertDontSee('Promo aniversario');
+        $this->get(route('suscripciones.auditoria', ['desde' => '2027-01-10', 'hasta' => '2027-01-10']))->assertOk()->assertSee('Promo aniversario');
+        // Un filtro mal escrito no rompe la página.
+        $this->get(route('suscripciones.auditoria', ['desde' => 'ayer', 'usuario' => 'x']))->assertOk();
     }
 
     public function test_la_congelacion_corre_el_proximo_cobro(): void

@@ -84,6 +84,14 @@ Devuelve los planes activos (`status = 1`), visibles (`visible_web = 1`) y de un
 }
 ```
 
+`detalles` llega ordenado por `orden`. La tarjeta del plan pinta cada uno con su `icono` (clase de Font Awesome 5 elegida en el panel) y según su `tipo`:
+
+| `tipo` | Qué es | Cómo se ve en la tarjeta |
+|---|---|---|
+| `caracteristica` | Lo que incluye el plan | Icono naranja, texto normal |
+| `beneficio` | Ventaja que se quiere resaltar | Icono verde, texto en negrita |
+| `restriccion` | Condición o límite | Gris y al final de la lista, junto a permanencia y seguro |
+
 ### Qué planes salen en la web
 
 Un plan aparece en este endpoint, y se puede pagar con `POST /checkout/ordenes`, solo si cumple las tres condiciones:
@@ -113,7 +121,7 @@ Diferencias para el front entre los dos tipos:
 |---|---|---|
 | Qué pasa en la pasarela | Inscribe la tarjeta; el backend cobra el mes 1 | Paga el total una sola vez |
 | `cobro_hoy` | Valor del mes 1 | `precio_final` (+ seguro si se incluye) |
-| Fecha de inicio | El día del pago (no se envía) | `fecha_inicio`, de hoy a 60 días |
+| Fecha de inicio | El día del pago (no se envía) | `fecha_inicio`, de hoy a un mes después |
 | Seguro | Cobro aparte, días después | Se suma al pago inicial |
 | Autorización de débito | Obligatoria | No aplica |
 | `suscripcion` en la orden | Objeto con tarjeta y próximo cobro | `null` |
@@ -168,7 +176,7 @@ Cabecera obligatoria: `Idempotency-Key: {16 a 80 caracteres [A-Za-z0-9_-]}`. Gen
 | `cliente.fecha_nacimiento` | cliente nuevo | `AAAA-MM-DD`, no futura. |
 | `cliente.direccion` | no | Máx. 150. |
 | `incluir_seguro` | no | Solo tiene efecto si `seguro.modo = opcional`. |
-| `fecha_inicio` | no | Solo pago único: hoy a 60 días. El débito inicia el día del pago. |
+| `fecha_inicio` | no | Solo pago único: de hoy a un mes después (mes calendario; 31 de enero → 28 de febrero). El débito inicia el día del pago. |
 | `acepta_terminos` | sí | Debe ser `true`. |
 | `acepta_tratamiento_datos` | sí | Debe ser `true`. |
 | `acepta_debito_automatico` | débito | Debe ser `true` en planes `suscripcion`. |
@@ -268,12 +276,18 @@ Errores:
 | Momento | Qué hace el sistema |
 |---|---|
 | Día del pago | Cobra el mes 1, crea la persona y el usuario (si era nueva), activa el plan y envía la factura. |
-| + `seguro.dias_cobro` días | Cobra el seguro con la tarjeta inscrita (si aplica). Si falla 3 veces no se cancela el plan; se avisa a administración. |
-| Cada mes, mismo día | Cobra la mensualidad con la tarifa de ese mes y abre un nuevo periodo. |
-| Cobro rechazado | 3 intentos, uno por día. El plan sigue activo entre intentos. |
-| Tercer rechazo | Baja del plan, baja de la tarjeta en la pasarela y correo al cliente. |
+| + `seguro.dias_cobro` días | Cobra el seguro con la tarjeta inscrita (si aplica). Si falla 3 veces no se suspende el plan; se avisa a administración y el cobro queda pendiente en el panel. |
+| Cada mes, mismo día | Cobra la mensualidad con la tarifa de ese mes (o con el descuento que se le haya puesto desde el panel) y abre un nuevo periodo. |
+| Primer rechazo de la mensualidad | **El plan se suspende de inmediato** (el cliente no puede ingresar a clases) y se avisa por correo. La tarjeta **sigue inscrita**. |
+| Reintentos | 3 cobros automáticos en total, uno cada 3 días (día 0, 3 y 6). Si uno se aprueba, el plan se reactiva con el periodo original. |
+| Tercer rechazo | No hay baja automática: el débito queda **en mora** (plan suspendido, tarjeta inscrita) hasta que desde el panel se cobre de nuevo, se reciba el pago por otro medio o se cancele. |
+| Pago en la sede | El admin registra el pago (efectivo, transferencia, datáfono): no se cobra la tarjeta, el plan se activa y se programa la siguiente mensualidad. |
 | Último mes (`duracion_meses`) | Baja de la tarjeta al cobrar; el servicio va hasta el fin del periodo. |
 | Cancelación | Desde el panel. Aplica el preaviso y la multa configurados en el plan (multa hoy en 0). |
+
+La tarjeta solo se da de baja en la pasarela cuando el débito **termina** (último mes cobrado o cancelación cumplida) o con la baja inmediata desde el panel. Un cobro rechazado nunca la elimina.
+
+Si el cliente paga tarde, el periodo conserva sus fechas originales (los días de mora no se reponen). Única excepción: si paga cuando ese mes ya pasó completo, el periodo arranca el día del pago y el día de cobro se mueve a esa fecha.
 
 ## 7. Operación (backend)
 
@@ -286,7 +300,8 @@ Variables de entorno (ver `.env.example`):
 | `PLACETOPAY_ACEPTAR_SHA1` | `false` cuando PlacetoPay confirme firma SHA-256. |
 | `PAGOS_FRONT_URL` | URL de la landing; con ella se arma el retorno `/planes/resultado/{orden}`. |
 | `PAGOS_TIPOS_WEB` | Tipos de plan que la web muestra y permite pagar. **En uso: `suscripcion,prepago`.** Si falta, se asume `suscripcion`. Ver "Qué planes salen en la web". |
-| `PAGOS_REINTENTOS_MAX`, `PAGOS_REINTENTO_INTERVALO_DIAS` | 3 intentos, 1 día. |
+| `PAGOS_REINTENTOS_MAX`, `PAGOS_REINTENTO_INTERVALO_DIAS` | Cobros automáticos por mensualidad (3, contando el del día de cobro) y días entre uno y otro (3). |
+| `PAGOS_COBRO_MINIMO` | Valor mínimo en COP al que puede quedar un cobro con descuento (1000). |
 | `PAGOS_CORREO_ADMIN` | Copia de los avisos. |
 | `TRUSTED_PROXIES` | Solo si hay un proxy/CDN delante (para obtener la IP real). |
 
@@ -294,14 +309,23 @@ Cron en Hostinger (uno solo): `* * * * * cd /ruta/al/proyecto && php artisan sch
 
 | Comando | Cuándo | Qué hace |
 |---|---|---|
-| `suscripciones:cobrar` | 06:00 | Cobra lo que vence hoy y los reintentos. Acepta `--fecha=AAAA-MM-DD` para recuperar un día caído. |
+| `suscripciones:cobrar` | 06:00 | Cobra lo que vence hoy y los reintentos programados (nunca un cobro que ya agotó los suyos). Acepta `--fecha=AAAA-MM-DD` para recuperar un día caído. Su línea de log incluye cuántos débitos hay en mora. |
 | `control:diario` | 07:00 | Revisión diaria existente (no expira planes de débito que siguen cobrando). |
 | `suscripciones:avisos` | 09:00 | Aviso 3 días antes del cobro y de tarjetas por vencer. |
 | `pagos:sonda` | cada 10 min | Resuelve órdenes y cobros sin estado final; reintenta bajas de tarjeta. |
 
 Dónde mirar: panel → **Débito automático** (suscripciones, cobros, intentos, auditoría) y **Pagos web**; log `storage/logs/pagos-AAAA-MM-DD.log`; tablas `pagos_auditoria`, `transacciones_pago`, `webhooks_pasarela`.
 
-Base de datos: `php artisan migrate`, o importar `vitalfut_ajustes_pasarela_pagos.sql` sobre una base existente. Las dos vías dejan el mismo esquema.
+Gestión de un cobro desde el panel (detalle del débito, solo rol admin):
+
+| Acción | Cuándo | Qué hace |
+|---|---|---|
+| **Cobrar ahora / Reintentar cobro** | Cobro vencido: el del día, en reintento o con los reintentos agotados | Cobra con la tarjeta inscrita. Un rechazo no elimina la tarjeta. |
+| **Recibir pago por otro medio** | Mismo caso | Marca el cobro como pagado (efectivo, transferencia, datáfono, otro) sin tocar la tarjeta; activa el plan, factura y programa la siguiente cuota. Guarda recibo, observación y quién lo registró. |
+| **Descuento a la mensualidad pendiente** | Antes de que se pague (incluso antes del vencimiento) | Baja el valor de **ese** cobro, por porcentaje o en pesos; nunca lo sube. Exige motivo, avisa al cliente y el mes siguiente vuelve a su tarifa. |
+| **Auditoría** (`/suscripciones/auditoria`) | Siempre | Quién cobró, recibió pagos, aplicó descuentos, canceló o congeló, con fecha, IP y detalle. Filtros por usuario, acción, origen y fechas. |
+
+Base de datos: `php artisan migrate`, o importar sobre una base existente `vitalfut_ajustes_pasarela_pagos.sql` (pasarela) y luego `vitalfut_ajustes_cobros_debito.sql` (descuento y pago en sede). Las dos vías dejan el mismo esquema.
 
 ## 8. Pruebas
 

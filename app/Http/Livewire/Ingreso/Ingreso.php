@@ -6,6 +6,7 @@ use Livewire\Component;
 use App\Models\Persona;
 use App\Models\PerPLanes;
 use App\Models\Ingreso as Ingresos;
+use App\Models\Suscripcion;
 use Carbon\Carbon;
 
 
@@ -78,7 +79,11 @@ class Ingreso extends Component
        $this->per_planes =$datos[0]->id_perplanes;
        $this->sede =$datos[0]->nombre_sede .' | '. $datos[0]->direccion ;
        }else{
-        $this->emit('alert', ['title' => 'Atencion!', 'text' => 'El numero de identificacion: '.$this->numero_documento.' no tiene planes activos actualmente','icon'=>'warning']);
+        // Débito automático con la mensualidad sin pagar: se explica por qué no puede entrar.
+        $texto = Suscripcion::enMoraPorDocumento((string) $this->numero_documento)
+            ? 'El numero de identificacion: '.$this->numero_documento.' tiene el plan SUSPENDIDO por falta de pago del débito automático. Debe ponerse al día en administración para ingresar.'
+            : 'El numero de identificacion: '.$this->numero_documento.' no tiene planes activos actualmente';
+        $this->emit('alert', ['title' => 'Atencion!', 'text' => $texto,'icon'=>'warning']);
         $this->numero_documento = '';
         
        }   

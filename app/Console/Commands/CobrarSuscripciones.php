@@ -2,6 +2,7 @@
 
 namespace App\Console\Commands;
 
+use App\Models\Suscripcion;
 use App\Models\SuscripcionCobro;
 use App\Services\Pagos\AuditoriaPagos;
 use App\Services\Pagos\SuscripcionService;
@@ -12,6 +13,9 @@ use Illuminate\Support\Facades\Log;
 /**
  * Débito automático: cobra con la tarjeta tokenizada todo lo que vence hoy
  * (mensualidades, seguros, multas) y los reintentos programados.
+ *
+ * Un cobro que agotó sus reintentos ("fallido") ya no se toca aquí: queda
+ * pendiente para gestionarlo desde el panel.
  *
  * Debe correr ANTES de control:diario (que expira planes por fecha).
  */
@@ -54,9 +58,12 @@ class CobrarSuscripciones extends Command
             }
         }
 
+        // Débitos con el plan suspendido por falta de pago (para hacerles seguimiento en el panel).
+        $enMora = Suscripcion::where('estado', Suscripcion::ESTADO_EN_MORA)->count();
+
         $resumen = "[suscripciones:cobrar] {$fecha->toDateString()} | cobros: {$cobros->count()} | aprobados: {$conteo['aprobado']} | "
-            ."rechazados con reintento: {$conteo['programado']} | fallidos definitivos: {$conteo['fallido']} | "
-            ."sin respuesta: {$conteo['en_proceso']} | suscripciones terminadas: {$terminadas}";
+            ."rechazados con reintento: {$conteo['programado']} | rechazados sin más reintentos: {$conteo['fallido']} | "
+            ."sin respuesta: {$conteo['en_proceso']} | suscripciones terminadas: {$terminadas} | en mora: {$enMora}";
 
         $this->info($resumen);
         Log::channel('pagos')->info($resumen);

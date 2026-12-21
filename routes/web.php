@@ -137,7 +137,10 @@ Route::middleware(['auth:sanctum', 'verified', 'role:admin'])->group(function ()
     Route::get('/suscripciones', [App\Http\Controllers\SuscripcionController::class, 'index'])->name('suscripciones.index');
     Route::get('/suscripciones/{suscripcion}', [App\Http\Controllers\SuscripcionController::class, 'show'])->whereNumber('suscripcion')->name('suscripciones.show');
     Route::post('/suscripciones/{suscripcion}/cancelar', [App\Http\Controllers\SuscripcionController::class, 'cancelar'])->whereNumber('suscripcion')->name('suscripciones.cancelar');
+    Route::get('/suscripciones/auditoria', [App\Http\Controllers\SuscripcionController::class, 'auditoria'])->name('suscripciones.auditoria');
+    Route::post('/suscripciones/{suscripcion}/pagos-en-sede', [App\Http\Controllers\SuscripcionController::class, 'registrarPago'])->whereNumber('suscripcion')->name('suscripciones.pagos-en-sede');
     Route::post('/suscripciones/cobros/{cobro}/reintentar', [App\Http\Controllers\SuscripcionController::class, 'reintentarCobro'])->whereNumber('cobro')->name('suscripciones.cobros.reintentar');
+    Route::post('/suscripciones/cobros/{cobro}/descuento', [App\Http\Controllers\SuscripcionController::class, 'descuento'])->whereNumber('cobro')->name('suscripciones.cobros.descuento');
     Route::get('/pagos-web', [App\Http\Controllers\SuscripcionController::class, 'pagos'])->name('pagos.index');
 
     // Congelación de planes

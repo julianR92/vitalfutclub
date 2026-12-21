@@ -15,7 +15,7 @@ class Suscripcion extends Model
     protected $table = 'suscripciones';
 
     const ESTADO_ACTIVA = 'activa';
-    const ESTADO_EN_MORA = 'en_mora';                               // cobro fallido, reintentando
+    const ESTADO_EN_MORA = 'en_mora';                               // mensualidad sin pagar: plan suspendido, tarjeta inscrita
     const ESTADO_CANCELACION_PROGRAMADA = 'cancelacion_programada'; // sin más cobros, servicio hasta fecha_fin
     const ESTADO_CANCELADA = 'cancelada';
     const ESTADO_FINALIZADA = 'finalizada';                         // se cobró el último mes del plan
@@ -103,6 +103,19 @@ class Suscripcion extends Model
     public function scopeVigentes($query)
     {
         return $query->whereIn('estado', self::ESTADOS_VIGENTES);
+    }
+
+    /**
+     * true si la persona con ese documento tiene el plan suspendido por una
+     * mensualidad sin pagar (para explicarlo en el registro de ingreso).
+     */
+    public static function enMoraPorDocumento(string $documento): bool
+    {
+        return static::where('estado', self::ESTADO_EN_MORA)
+            ->whereHas('persona', function ($q) use ($documento) {
+                $q->where('documento', $documento);
+            })
+            ->exists();
     }
 
     public function esVigente(): bool

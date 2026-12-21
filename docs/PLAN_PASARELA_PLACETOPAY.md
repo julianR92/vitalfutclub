@@ -13,6 +13,8 @@ Hoy la landing Angular (`C:\projects\vitalfut-landing\`) termina la compra abrie
 
 Decisiones ya confirmadas contigo: reintentos 1 por día x 3 días **con acceso**; el plan inicia el día del pago y se cobra en el aniversario mensual; la persona + usuario se crean **solo cuando el pago queda aprobado**.
 
+> **Cambio del 21-12-2026 (reemplaza la política de reintentos de arriba y de §5.2):** el plan se **suspende desde el primer rechazo**; los cobros automáticos son 3, **uno cada 3 días**; agotados **no hay baja**: el débito queda en mora con la tarjeta inscrita hasta que desde el panel se cobre, se reciba el pago por otro medio o se cancele. Un rechazo nunca elimina la tarjeta (solo se da de baja al terminar el débito o con la baja inmediata). Se añadieron el pago recibido en sede, el descuento sobre la mensualidad pendiente y la página de auditoría del módulo. Detalle vigente en `docs/API_PAGOS.md` §6 y §7.
+
 ## 2. Qué dice la documentación de PlacetoPay (verificado)
 
 | Tema | Hecho |
@@ -111,9 +113,9 @@ Cada cobro mensual aprobado cierra el `per_plan` anterior y crea uno nuevo (peri
 
 - Toma cobros con `fecha_programada`/`proximo_intento <= hoy`, bloquea la fila, la marca `en_proceso` y llama `collect` con referencia determinística `VF-S{id}-C{ciclo}-I{intento}` (protege de doble cobro junto con la regla de 24 h de PlacetoPay).
 - **Aprobado**: cierra el `per_plan` anterior, crea el del nuevo periodo, programa el siguiente ciclo con la tarifa de ese mes (`addMonthsNoOverflow` desde `fecha_inicio`). Si era el último ciclo (`duracion_meses`) → invalida el token y la suscripción queda `finalizada` al terminar el periodo.
-- **Rechazado**: `intentos++`, estado `en_mora`, `proximo_intento = mañana`, correo al cliente. El plan **sigue activo** (`control:diario` no expira por fecha un `per_plan` cuya suscripción está `en_mora`).
-- **Tercer fallo**: `per_plan.estado = 0`, suscripción `cancelada` (motivo `mora`), token invalidado, correo a cliente y administración.
-- Seguro: mismo motor con concepto `seguro`; si falla 3 veces se marca `fallido` y se avisa a administración **sin** dar de baja el plan (supuesto, ver §9).
+- **Rechazado** (vigente desde el 21-12-2026): `intentos++`, estado `en_mora`, `per_plan.estado = 0` (**plan suspendido desde el primer rechazo**), `proximo_intento = hoy + 3 días`, correo al cliente. El token no se toca.
+- **Tercer fallo**: el cobro queda `fallido` (pendiente de pago) y la suscripción sigue `en_mora`; no hay baja ni se invalida el token. Se resuelve desde el panel: cobrar de nuevo, recibir el pago por otro medio o cancelar.
+- Seguro: mismo motor con concepto `seguro`; si falla 3 veces se marca `fallido` y se avisa a administración **sin** suspender el plan; el cobro queda pendiente en el panel.
 
 ### 5.3 Pago único (listo, oculto)
 
@@ -129,7 +131,7 @@ Consulta en PlacetoPay toda orden/transacción `pendiente`/`procesando` y expira
 
 ## 6. Backend: qué se construye
 
-**Configuración**: `config/placetopay.php` (`base_url`, `login`, `secret_key`, `timeout`, `locale`, `expiracion_minutos`) y `config/pagos.php` (`front_url`, `tipos_web`, `reintentos_max=3`, `reintento_intervalo_dias=1`, `correo_admin`, versión de textos legales). Claves nuevas en `.env.example` sin valores; las credenciales de prueba de la captura van solo en `.env` local. Canal de log `pagos` (diario, 180 días, sin secretos ni tokens). `TrustProxies` según Hostinger.
+**Configuración**: `config/placetopay.php` (`base_url`, `login`, `secret_key`, `timeout`, `locale`, `expiracion_minutos`) y `config/pagos.php` (`front_url`, `tipos_web`, `reintentos_max=3`, `reintento_intervalo_dias=3`, `cobro_minimo=1000`, `correo_admin`, versión de textos legales). Claves nuevas en `.env.example` sin valores; las credenciales de prueba de la captura van solo en `.env` local. Canal de log `pagos` (diario, 180 días, sin secretos ni tokens). `TrustProxies` según Hostinger.
 
 **Servicios** (`app/Services/`):
 - `Pagos/PlacetoPay/PlacetoPayClient.php`: `crearSesionPago`, `crearSesionSuscripcion`, `consultarSesion`, `cobrarConToken`, `invalidarToken`, `reversar`; usa la fachada `Http` (Guzzle ya instalado) con timeouts; registra cada llamada en `transacciones_pago`.

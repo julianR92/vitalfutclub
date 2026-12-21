@@ -12,6 +12,22 @@ class PlanDetalle extends Model
 
     protected $table = 'planes_detalles';
 
+    /**
+     * Tipos de detalle y cómo los pinta la landing en la tarjeta del plan
+     * (planes-by-city.component):
+     *  - caracteristica: lo que incluye el plan; icono naranja, texto normal.
+     *  - beneficio: ventaja que se quiere resaltar; icono verde, texto en negrita.
+     *  - restriccion: condición o límite; en gris y al final de la lista.
+     */
+    const TIPOS = [
+        'caracteristica' => 'Característica',
+        'beneficio' => 'Beneficio',
+        'restriccion' => 'Restricción',
+    ];
+
+    /** Clase de Font Awesome 5 (la landing la usa tal cual), p. ej. "fas fa-futbol". */
+    const ICONO_VALIDO = '/^fa[srlbd]? fa-[a-z0-9\-]+$/';
+
     protected $fillable = [
         'plan_id',
         'titulo',

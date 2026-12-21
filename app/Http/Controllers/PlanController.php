@@ -230,12 +230,15 @@ class PlanController extends Controller
                     })
                 ],
                 'descripcion' => 'nullable|string|max:1000',
-                'icono' => 'required|string|max:100',
+                'icono' => ['required', 'string', 'max:100', 'regex:'.PlanDetalle::ICONO_VALIDO],
                 'orden' => 'nullable|integer|min:0',
-                'tipo' => 'required|string|max:50',
+                'tipo' => ['required', Rule::in(array_keys(PlanDetalle::TIPOS))],
             ], [
                 'titulo.unique' => 'Ya existe un detalle con este título para este plan.',
-                'icono.required' => 'Debe seleccionar un icono.'
+                'icono.required' => 'Debe seleccionar un icono.',
+                'icono.regex' => 'El icono seleccionado no es válido.',
+                'tipo.required' => 'Debe seleccionar el tipo de detalle.',
+                'tipo.in' => 'El tipo de detalle no es válido.',
             ]);
 
             $validated['plan_id'] = $plan->id;
@@ -245,6 +248,8 @@ class PlanController extends Controller
 
             return redirect()->route('planes.show', $plan)
                 ->with('success', 'Detalle agregado exitosamente.');
+        } catch (ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             return redirect()->back()
                 ->with('error', 'Error al agregar el detalle: ' . $e->getMessage())
@@ -273,12 +278,15 @@ class PlanController extends Controller
                     })->ignore($detalle->id)
                 ],
                 'descripcion' => 'nullable|string|max:1000',
-                'icono' => 'required|string|max:100',
+                'icono' => ['required', 'string', 'max:100', 'regex:'.PlanDetalle::ICONO_VALIDO],
                 'orden' => 'nullable|integer|min:0',
-                'tipo' => 'required|string|max:50',
+                'tipo' => ['required', Rule::in(array_keys(PlanDetalle::TIPOS))],
             ], [
                 'titulo.unique' => 'Ya existe un detalle con este título para este plan.',
-                'icono.required' => 'Debe seleccionar un icono.'
+                'icono.required' => 'Debe seleccionar un icono.',
+                'icono.regex' => 'El icono seleccionado no es válido.',
+                'tipo.required' => 'Debe seleccionar el tipo de detalle.',
+                'tipo.in' => 'El tipo de detalle no es válido.',
             ]);
 
             $validated['orden'] = $validated['orden'] ?? 0;
@@ -287,6 +295,8 @@ class PlanController extends Controller
 
             return redirect()->route('planes.show', $plan)
                 ->with('success', 'Detalle actualizado exitosamente.');
+        } catch (ValidationException $e) {
+            throw $e;
         } catch (\Exception $e) {
             return redirect()->back()
                 ->with('error', 'Error al actualizar el detalle: ' . $e->getMessage())

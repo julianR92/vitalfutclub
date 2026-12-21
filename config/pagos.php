@@ -22,9 +22,14 @@ return [
     // Un mismo ajuste controla las dos cosas: no existe "visible pero no pagable".
     'tipos_web' => array_values(array_filter(array_map('trim', explode(',', (string) env('PAGOS_TIPOS_WEB', 'suscripcion'))))),
 
-    // Débito automático: intentos de cobro por ciclo y días entre intentos.
+    // Débito automático: cobros automáticos por ciclo (el del día de cobro
+    // cuenta) y días entre uno y otro. Con 3 y 3: día 0, día 3 y día 6.
+    // Agotados, el cobro queda pendiente para gestionarlo desde el panel.
     'reintentos_max' => max(1, (int) env('PAGOS_REINTENTOS_MAX', 3)),
-    'reintento_intervalo_dias' => max(1, (int) env('PAGOS_REINTENTO_INTERVALO_DIAS', 1)),
+    'reintento_intervalo_dias' => max(1, (int) env('PAGOS_REINTENTO_INTERVALO_DIAS', 3)),
+
+    // Valor mínimo (COP) al que se puede dejar un cobro con descuento.
+    'cobro_minimo' => max(1, (int) env('PAGOS_COBRO_MINIMO', 1000)),
 
     // Días de anticipación del aviso de próximo cobro.
     'aviso_dias_antes' => (int) env('PAGOS_AVISO_DIAS_ANTES', 3),

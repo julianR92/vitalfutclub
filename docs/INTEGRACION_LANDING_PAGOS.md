@@ -17,7 +17,7 @@ La web vende los dos tipos de plan (`PAGOS_TIPOS_WEB=suscripcion,prepago` en el 
 
 | | Débito automático (`suscripcion`) | Pago único (`prepago`) |
 |---|---|---|
-| Paso de fecha de inicio | No: empieza el día del pago | Sí: enviar `fecha_inicio` (hoy a 60 días) |
+| Paso de fecha de inicio | No: empieza el día del pago | Sí: enviar `fecha_inicio` (de hoy a un mes después) |
 | Casilla de autorización de débito | Obligatoria | No se muestra |
 | Texto del botón | "Inscribir tarjeta y pagar" | "Pagar" |
 | Seguro | "Se cobrará aparte el día N" | Se suma al total de hoy |
@@ -230,7 +230,7 @@ Páginas nuevas enlazadas desde el checkout y el pie de página:
 
 - Términos y condiciones de la compra (incluye la frase del comprobante: "una vez cancelado no es reembolsable ni congelable", si sigue vigente).
 - Política de tratamiento de datos personales (Ley 1581 de 2012).
-- Condiciones del débito automático: valor por mes, día de cobro, permanencia, preaviso de cancelación, qué pasa si el cobro falla (3 intentos y baja) y cómo cancelar.
+- Condiciones del débito automático: valor por mes, día de cobro, permanencia, preaviso de cancelación, qué pasa si el cobro falla (el plan se suspende desde el primer rechazo; se reintenta cada 3 días hasta 3 veces; si no se logra, el plan sigue suspendido y la tarjeta inscrita hasta que el cliente pague —también puede hacerlo en la sede— o cancele) y cómo cancelar.
 
 La versión aceptada se guarda en cada orden (`PAGOS_VERSION_TEXTOS` en el backend): al cambiar los textos, avisar para subir la versión.
 
