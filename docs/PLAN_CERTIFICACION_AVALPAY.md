@@ -1,0 +1,239 @@
+# Plan: certificación Avalpay/PlacetoPay — tokenización, rechazos y brechas de front y back
+
+**Estado:** plan aprobado el 23-12-2026. **Nada de esto está implementado todavía.**
+**Fuentes:** correo de Avalpay del 23-12-2026 ("Proceso de implementación pasarela AVALPAY", analista de implementación) y "Guía de certificación WC" v1.1 (febrero 2025).
+**Plan de la landing:** `C:\projects\vitalfut-landing\PLAN_CERTIFICACION_AVALPAY.md`.
+
+## 1. Contexto
+
+Avalpay definió qué va a validar en la certificación del flujo de **tokenización + cobro con token (collect)**. Al comparar con el código aparecen tres problemas:
+
+1. **El commit `8c4c8c2` rompió una regla obligatoria.** Tras el tercer rechazo la tarjeta sigue inscrita, el cobro queda `fallido` "pendiente" y el panel puede cobrarla un 4.º, 5.º… intento (`PanelSuscripcionesTest` afirma `intentos === 4`). La certificación exige máximo 3 intentos e invalidar el token al tercero; de lo contrario "la pasarela no se hace responsable de multas o sanciones impuestas por las marcas".
+2. **No existe la distinción recuperable / no recuperable.** Una tarjeta robada, perdida, vencida o bloqueada debe invalidarse al primer rechazo, sin reintentos.
+3. **Faltan requisitos nuevos:** indicador MIT/CIT (`metadata.initiatorIndicator`), mensaje de pago pendiente con referencia y contacto, validaciones por tipo de documento, referencia alfanumérica, resumen completo en los estados no aprobados, logo de Avalpay y preguntas frecuentes.
+
+**La documentación del repo está desactualizada respecto a la landing.** `CLAUDE.md` y `docs/PLAN_PASARELA_PLACETOPAY.md` dicen que la landing termina la compra en WhatsApp. No es así: desde los commits `687144f`, `08bfbc1` y `3a52d50` la landing crea la orden, redirige a `process_url`, envía `Idempotency-Key`, tiene la página `/planes/resultado/:orden` con consulta periódica, tres casillas de consentimiento y control de doble clic. Lo que le falta es acotado (sección 4).
+
+### Decisiones confirmadas (23-12-2026)
+
+| Tema | Decisión |
+|---|---|
+| Mensualidad: 3.er rechazo recuperable, o 1.er rechazo no recuperable | **Baja total, como antes del commit `8c4c8c2`**: token invalidado en la pasarela, débito `cancelada`, el cliente se reinscribe por la web |
+| Antes del 3.er rechazo | **Se mantiene lo actual**: plan suspendido desde el 1.er rechazo, intentos los días 0, 3 y 6 |
+| Seguro (o multa): 3 rechazos, o rechazo no recuperable | Token invalidado; **el plan termina al final del mes ya pagado** |
+| Pago en sede, descuento y "cobrar ahora" del panel | Se conservan **solo mientras el cobro está en reintento**; "cobrar ahora" cuenta dentro de los 3 intentos |
+
+## 2. Estado frente a la certificación
+
+| Requisito | Hoy | Acción |
+|---|---|---|
+| Resumen al volver (aprobado): referencia, estado, valor, fecha | Cumple | — |
+| Resumen al volver (cancelado / rechazado / pendiente) | Parcial: la landing no muestra fecha ni valor | L1 |
+| Referencia del collect = referencia guardada en BD | Cumple al enviar; no se valida la que devuelve la pasarela | B4 |
+| Indicador MIT/CIT | **Falta** | B3 |
+| Cancelar la suscripción + `instrument/invalidate` | Cumple (panel admin) | B2 (barrido de respaldo) |
+| Máximo 3 intentos e invalidar al tercero | **Incumple** | B1, B2 |
+| Invalidación inmediata en rechazos no recuperables | **Falta** | B1, B2 |
+| Expiración de la sesión entre 10 y 30 min | Cumple con 20; la configuración admite 5 | B8 |
+| Consulta de la sesión al retornar; collect final sin re-consultar | Cumple | — |
+| Control de doble clic en el botón de pago | Cumple (landing, cuatro capas) | — |
+| Pago pendiente: mensaje con referencia, valor y contacto | **Falta** | B5, L2 |
+| Referencia alfanumérica de máximo 32 caracteres | Parcial: lleva guiones | B4 |
+| Validación de campos (nombre, documento por tipo, celular, correo) | Parcial | B6, L3 |
+| IP y user agent del usuario final | Parcial: el cron envía `127.0.0.1` | B7 |
+| Webhook con firma + sonda | Cumple (sonda cada 10 min) | Informar al analista |
+| Logo de Avalpay en el resumen previo; T&C y política de datos aceptados | Parcial: sin logo; textos "en revisión" | L4, L6 |
+| Preguntas frecuentes con mención a Avalpay | **Falta** | L5 |
+| Histórico de transacciones (recomendado) | Solo en el panel admin | B10 |
+| PSE (ya habilitado por el banco) | Parcial: un rechazo tardío no avisa al cliente | B9, L7 |
+| Impuestos, reverso, credenciales en `.env`, logs sin secretos | Cumple | Informar el reverso automático |
+
+## 3. Backend
+
+Sin cambios de esquema: `suscripciones.motivo_baja` es `varchar(30)` y no se necesitan columnas nuevas. PHP 7.4 (sin sintaxis de PHP 8).
+
+### B1. Clasificación de rechazos — `app/Services/Pagos/CodigosRechazo.php`
+
+- Nuevo `esNoRecuperable(?string $razon, ?string $mensajeCrudo = null): bool`:
+  - primero por **código**: lista en `config('pagos.rechazos_no_recuperables')` (env `PAGOS_RECHAZOS_NO_RECUPERABLES`, editable sin desplegar);
+  - respaldo por **texto** de la pasarela (la guía pide basarse en el motivo recibido): patrones `robada`, `perdida`, `vencida`, `bloqueada`, `cancelada`, `inválida`, `retención|retener|capturar`, `uso restringido`.
+- Lista inicial de códigos: `04, 07, 14, 15, 33, 34, 36, 41, 43, 54, 59, 62, 78`. `51` (fondos insuficientes) y los demás son recuperables.
+  - **Es una aproximación por el significado ISO 8583 de cada código.** La tabla oficial de PlacetoPay no está accesible públicamente; hay que confirmarla con Avalpay (sección 7) antes de certificar.
+- `SuscripcionService::aplicarResultado` calcula la clasificación con el mensaje crudo de `RespuestaPasarela`, antes de que `RegistroTransacciones::aplicarRespuesta` lo traduzca, y la pasa a `cobroRechazado`.
+
+Motivos que Avalpay exige tratar como no recuperables: tarjeta vencida con orden de retención; bloqueada o cancelada; vencida; robada; inválida; perdida; bloqueada en el archivo de tarjetas de uso restringido; tipo de tarjeta inválida; bloqueada retener/capturar.
+
+### B2. Camino del rechazo — `app/Services/Pagos/SuscripcionService.php`
+
+`cobroRechazado($cobro, $transaccion, bool $noRecuperable)`:
+
+- `$definitivo = $noRecuperable || $cobro->intentos >= config('pagos.reintentos_max')`.
+- **No definitivo** (igual que hoy): cobro `programado` con `proximo_intento` a 3 días; si es mensualidad, `suspenderPlan`. El correo pasa a decir "intento N de 3… si los 3 fallan daremos de baja el plan y eliminaremos tu tarjeta". Se añade aviso al cliente también en los rechazos del seguro (hoy no recibe ninguno).
+- **Definitivo**: cobro `fallido`, que vuelve a ser un estado **final**; auditoría `fallido` con `razon`, `intento` y `no_recuperable`. Después:
+  - mensualidad, o cualquier concepto con el débito ya `en_mora` → `darDeBaja($suscripcion, BAJA_MORA | BAJA_TARJETA, …)`;
+  - seguro o multa con el mes pagado → nuevo `terminarAlFinDelPeriodo()`: `invalidarToken`, cancela los cobros `programado`, deja el débito en `cancelacion_programada` con su `motivo_baja` y reutiliza `cerrarCobros($suscripcion, $proximo_cobro)`. `finalizarVencidas` y `control:diario` cierran cuando vence el periodo. Correo al cliente (hasta qué fecha entrena) y a administración.
+
+Cambios de apoyo:
+
+- `Suscripcion`: nueva `BAJA_TARJETA = 'tarjeta_invalida'`; `BAJA_MORA` vuelve a usarse.
+- `SuscripcionCobro::ESTADOS_PENDIENTES` pasa a `[programado]`. Se conserva la constante: los usos en `cancelar`, `finalizarVencidas`, `motivoNoCongelable`, `motivoNoGestionable` y `suscripciones/show.blade.php` quedan correctos sin tocarlos.
+- `darDeBaja`: el correo depende del motivo. Mora: "después de 3 intentos no fue posible cobrar… eliminamos los datos de tu tarjeta. Puedes inscribirte de nuevo". Tarjeta: texto genérico, sin detallar robo o pérdida (mismo criterio de `CodigosRechazo`).
+- `procesarCobro`: ya no cobra un `fallido`. Guarda dura: con `intentos >= reintentos_max` no se envía nada a la pasarela. `$manual` queda solo para la auditoría.
+- `programarSiguienteMensualidad`: sin token activo no programa y llama `cerrarCobros`. Evita que un débito sin tarjeta quede con acceso indefinido.
+- **Barrido de respaldo**, para cuando la pasarela no responde al invalidar:
+  - `reintentarInvalidaciones` (sonda) amplía su criterio a "token activo sin nada por cobrar": sin orden abierta y sin suscripción con `proximo_cobro` o cobros `programado` / `en_proceso`. Hoy solo cubre tokens sin suscripción vigente.
+  - `finalizarVencidas` reemplaza la rama `canceladasSinPago` por una reconciliación: suscripción vigente con mensualidad `fallido` y sin cobro `en_proceso` → `darDeBaja(BAJA_MORA)`. Cubre una caída a mitad del proceso y los registros `en_mora + fallido` que la lógica actual haya dejado en local o en sandbox.
+- El alta no cambia: si el primer collect se rechaza, el token se invalida de inmediato (`ProcesadorPagos::continuarPrimerCobro`).
+
+Caso borde a cubrir con test: un cobro `en_proceso` que se aprueba cuando el token ya fue invalidado por otro cobro. El periodo se abre, pero no se programa la cuota siguiente.
+
+Panel — `SuscripcionController::reintentarCobro`, `resources/views/suscripciones/show.blade.php`, `index.blade.php`:
+
+- "Cobrar ahora" solo sobre un cobro `programado` vencido. Muestra "Intento N de 3" y pide confirmación en el último ("si se rechaza se da de baja el débito y se elimina la tarjeta").
+- Se retiran los textos "la tarjeta sigue inscrita" y "cobra de nuevo cuando el cliente confirme". Un cobro `fallido` muestra la baja y su motivo.
+- `SuscripcionController::EVENTOS`: añadir `fin_por_tarjeta` y `referencia_no_coincide`.
+
+### B3. Indicador MIT/CIT — `app/Services/Pagos/PlacetoPay/PlacetoPayClient.php`, `config/placetopay.php`
+
+- `metadata` va en la **raíz** de la petición, al nivel de `auth` y `payment` (documentación de PlacetoPay): `'metadata' => ['initiatorIndicator' => …]`. Se añade en `cuerpoSesion()` y `cobrarConToken()` a partir de `$datos['iniciador']`. Un valor fuera de la lista admitida lanza excepción antes de enviar (la API rechaza valores no permitidos).
+- Valores admitidos: `AGENT`, `CARDHOLDER_COF`, `CARDHOLDER_RECURRING_VARIABLE_AMOUNT`, `CARDHOLDER_RECURRING_FIXED_AMOUNT`, `CARDHOLDER_WITH_INSTALLMENTS`, `MERCHANT_COF`, `MERCHANT_RECURRING_VARIABLE_AMOUNT`, `MERCHANT_RECURRING_FIXED_AMOUNT`, `MERCHANT_WITH_INSTALLMENTS`.
+- `config('placetopay.indicadores')`, con una variable de entorno por clave:
+
+| Operación | Quién la dispara | Valor por defecto |
+|---|---|---|
+| Sesión de suscripción (tokenización) | `CheckoutService` | `CARDHOLDER_COF` |
+| Primer collect (mes 1, cliente presente) | `ProcesadorPagos::continuarPrimerCobro` | `CARDHOLDER_COF` *(confirmar con Avalpay)* |
+| Collect del cron y "cobrar ahora" del panel | `SuscripcionService::enviarCobro` | `MERCHANT_COF` |
+| Sesión de pago único | `CheckoutService` | no se envía *(confirmar con Avalpay)* |
+
+- Los valores `*_COF` son los de los ejemplos que envió Avalpay. Quedan en configuración para cambiarlos sin desplegar si el analista pide otros.
+- El indicador se guarda en `transacciones_pago.request_data` como evidencia; verificar que `Redactor` no lo elimine. El reenvío por timeout usa la misma referencia y el mismo indicador.
+
+### B4. Referencias — `CheckoutService` (~L178), `ProcesadorPagos` (L262), `SuscripcionService::referenciaCobro`
+
+- Formato sin guiones, `^[A-Za-z0-9]{1,32}$`:
+
+| Operación | Hoy | Nuevo |
+|---|---|---|
+| Orden / sesión | `VFO123-A7K2` | `VFO123A7K2` |
+| Primer collect | `VFO123-A7K2-C1` | `VFO123A7K2C1` |
+| Collect mensual, seguro o multa | `VFS45-M3-I2-3F9A` | `VFS45M3I23F9A` |
+
+- `PlacetoPayClient` valida el patrón antes de enviar.
+- Validar la referencia devuelta: `RespuestaPasarela` expone `referenciaPago()`. Si no coincide con `transaccion->referencia` no se aplica el resultado: el cobro queda `en_proceso`, se audita `referencia_no_coincide` y se avisa a administración. Lo mismo en `PlacetoPayWebhookController` con el `reference` del cuerpo.
+- **Desplegar sin órdenes abiertas**: el primer cobro recalcula su referencia a partir de la orden, y un cambio de formato con una orden a medias abriría una transacción nueva.
+
+### B5. Pago pendiente con referencia, valor y contacto
+
+- `ElegibilidadService::bloqueoPorDocumento`: devuelve además `pago_pendiente {referencia, monto, moneda, fecha}` de la orden abierta.
+- `config/pagos.php`: `contacto {telefono, correo}` (env `PAGOS_CONTACTO_TELEFONO`, `PAGOS_CONTACTO_CORREO`).
+- `CheckoutApiController` / `CheckoutService`: el 409 `pago_pendiente` y `POST /checkout/cliente` incluyen ese bloque, `contacto` y el mensaje con la plantilla de la guía: "En este momento tu pago con referencia X por $Y se encuentra PENDIENTE de confirmación por parte de tu entidad financiera. Espera unos minutos y vuelve a consultar…".
+- `OrdenPagoPresenter`: añade `contacto` y `detalle_estado` (`cancelada_por_usuario` cuando la sesión trae la razón `?C`), sin crear estados nuevos.
+- Son campos aditivos: no rompen la landing actual. No exponen datos personales (referencia y valor de una orden, por documento).
+
+### B6. Validación de entrada — `app/Http/Requests/CrearOrdenRequest.php` (y la de `/checkout/cliente`)
+
+- Documento por tipo, con los patrones de PlacetoPay restringidos a dígitos (el panel y el ingreso por QR trabajan con documento numérico):
+
+| Tipo | Patrón |
+|---|---|
+| CC | `^[1-9][0-9]{3,9}$` |
+| TI | `^[1-9][0-9]{4,11}$` |
+| CE | `^[1-9][0-9]{3,7}$` |
+| PPN | `^[0-9]{4,16}$` |
+
+- Nombres y apellidos: `^[\pL\s]+$` (letras, tildes, ñ y espacios). Hoy también admite `'`, `.` y `-`.
+- Celular: `^3[0-9]{9}$`. Hoy acepta de 7 a 12 dígitos, y un teléfono fijo se omite sin aviso al enviarlo a la pasarela.
+- `Pagador::desdePersona`: sanea los nombres de personas antiguas antes de enviarlos.
+- Limitación conocida: un pasaporte o una cédula de extranjería con letras siguen sin poder usarse. Admitirlos implica revisar el panel y el ingreso; queda fuera de este plan.
+
+### B7. IP y user agent en collect
+
+- El cron y el panel envían la IP y el user agent con que el cliente inscribió la tarjeta (`suscripcion → orden.ip / user_agent`); respaldo `placetopay.ip_servidor`.
+- `config/placetopay.php`: `env('PLACETOPAY_IP_SERVIDOR') ?: '127.0.0.1'`. Hoy, con la variable vacía (así viene en `.env.example`), `ipAddress` sale vacío.
+- Despliegue: definir `TRUSTED_PROXIES` según Hostinger para que `ordenes_pago.ip` sea la IP real del comprador.
+
+### B8. Ajustes menores
+
+- `config/placetopay.php`: `expiracion_minutos` acotado a 10–30.
+- Sonda: se mantiene cada 10 min, más frecuente que los 15 que pide la certificación. Se informa al analista.
+
+### B9. PSE (solo pago único)
+
+- `ProcesadorPagos::rechazar`: si la orden estaba `procesando` (el cliente ya salió de la página), correo al cliente con referencia y valor. Hay que leer el correo antes de limpiar `datos_cliente`. Hoy la landing promete "te avisaremos por correo" y un rechazo tardío no avisa.
+- Confirmar con Avalpay que la sesión `subscription` solo ofrece tarjetas: el código y los textos del débito asumen tarjeta.
+- La respuesta de la orden ya trae `pago.banco` y `autorizacion` (CUS).
+
+### B10. Histórico del cliente (recomendado) — `Livewire/Persona/Historico` y su vista
+
+- "Mis pagos en línea": últimas 5 transacciones (`sesion_pago`, `collect`) con fecha y hora, referencia, autorización/CUS, estado y `COP $valor`. Además, estado del débito y tarjeta inscrita (franquicia y últimos 4 dígitos).
+- Vistas de administración (`pagos-web`, detalle del débito): columnas de moneda y autorización.
+
+### B11. Tests y documentación
+
+- `tests/Concerns/SimulaPlacetoPay.php`: código de rechazo por intento (hoy es uno global, `51`), invalidación fallida simulable, captura del cuerpo enviado para afirmar `metadata`, eco de `reference`.
+- Reescribir:
+  - `CicloSuscripcionTest`: 3.er rechazo → baja, token invalidado y `puede_comprar`; no recuperable al 1.er intento; seguro → fin al cierre del periodo; cobro en proceso aprobado con el token ya invalidado.
+  - `PanelSuscripcionesTest`: se elimina el caso `intentos === 4`; el cobro manual cuenta en los 3; pago en sede solo durante el reintento.
+  - `CongelacionPlanesTest`.
+- Nuevos: `CodigosRechazoTest::esNoRecuperable`; cliente (indicador por operación, patrón de referencia, referencia devuelta distinta); checkout (409 con referencia, valor y contacto; documento por tipo; nombres; celular); sonda (barrido de tokens).
+- Documentación: `CLAUDE.md` (regla "Mensualidad rechazada", la precaución que hoy prohíbe invalidar en el rechazo, estado real de la landing), `docs/API_PAGOS.md` §6–7 y campos nuevos, `docs/INTEGRACION_LANDING_PAGOS.md`, nota de cambio en `docs/PLAN_PASARELA_PLACETOPAY.md`, `.env.example`. Subir `PAGOS_VERSION_TEXTOS` junto con la landing.
+
+## 4. Landing (resumen)
+
+El detalle está en `C:\projects\vitalfut-landing\PLAN_CERTIFICACION_AVALPAY.md`.
+
+| # | Cambio |
+|---|---|
+| L1 | Página de resultado: referencia, estado, fecha y hora, valor y moneda en **todos** los estados; razón social y NIT; contacto en pendiente, procesando y error |
+| L2 | 409 `pago_pendiente`: mostrar referencia, valor y contacto |
+| L3 | Validaciones iguales a B6 |
+| L4 | Logo de Avalpay en el resumen previo al pago |
+| L5 | Página de preguntas frecuentes con el documento de Avalpay |
+| L6 | Textos legales definitivos: hoy contradicen al backend sobre los reintentos |
+| L7 | Textos de medio de pago (tarjeta o PSE en pago único; tarjeta en débito) |
+| L8 | Tipos, `<noscript>`, sincronizar copias de la documentación |
+| L9 | Specs de las utilidades puras |
+| L10 | Host real de Avalpay en `hostsPasarela` al salir a producción |
+
+## 5. Orden de ejecución
+
+1. **Rechazos y token** (B1, B2 y sus tests): es el incumplimiento que bloquea la certificación.
+2. **MIT/CIT y referencias** (B3, B4 y sus tests).
+3. **Contrato del checkout** (B5, B6, B7, B8, B9) y actualización de `docs/API_PAGOS.md`.
+4. **Landing** (L1–L9) contra el backend ya actualizado.
+5. **Histórico del cliente y documentación** (B10, B11).
+6. **Evidencia en sandbox** y envío al analista: URL del sitio de pruebas, URL de notificación y cuenta de prueba.
+
+Commits por fase con el formato del repo (`fix(...)` / `feat(...)`).
+
+## 6. Verificación
+
+- `php artisan test` (BD `vitalfut_test`): toda la suite de `tests/Feature/Pagos` y `tests/Unit/Pagos`.
+- Sandbox, moviendo fechas con `php artisan suscripciones:cobrar --fecha=`:
+  - tokenización aprobada y "No deseo continuar" → resumen con referencia, estado, valor y fecha;
+  - 3 rechazos recuperables → 3 filas `collect` (I1 a I3), 1 fila `invalidate` aprobada, débito `cancelada` y ningún 4.º intento posible desde el panel;
+  - rechazo no recuperable → `invalidate` inmediato, sin reintento programado;
+  - seguro rechazado 3 veces → token invalidado y plan activo hasta el fin del periodo;
+  - cancelación desde el panel → `invalidate` aprobado.
+- `transacciones_pago.request_data`: `metadata.initiatorIndicator` correcto por operación; referencia enviada = guardada = devuelta.
+- `storage/logs/pagos-*.log`: sin `secretKey`, `tranKey` ni tokens.
+- Landing: ver su plan.
+
+## 7. Pendientes que no dependen del código
+
+**Del comercio**
+
+- Documento de preguntas frecuentes que envió Avalpay (L5).
+- NIT y razón social exacta; teléfono y correo de atención (B5, L1, L6).
+- URL pública de pruebas del sitio y del webhook, y una cuenta de prueba para el analista.
+
+**Preguntar a Avalpay en el hilo de correo**
+
+1. Código `reason` de cada uno de los 9 motivos no recuperables.
+2. `initiatorIndicator` del primer collect tras tokenizar y de la sesión de pago único; si prefieren `*_RECURRING_VARIABLE_AMOUNT`, dado que el valor mensual cambia con las promociones.
+3. Si la sesión `subscription` muestra PSE y cómo limitarla a tarjetas.
+4. Qué `ipAddress` esperan en un collect iniciado por el comercio.
+5. Tarjetas de prueba que simulen cada motivo de rechazo en collect (la página pública de tarjetas de prueba solo distingue "rechaza" y "pendiente").
+6. Registro de la URL de notificación y activación de la firma SHA-256.
+7. Informar que el reverso por API solo se usa de forma automática ante incidencias (pago aprobado que no se puede convertir en plan).
