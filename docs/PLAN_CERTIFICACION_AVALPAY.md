@@ -126,7 +126,11 @@ Panel — `SuscripcionController::reintentarCobro`, `resources/views/suscripcion
 ### B5. Pago pendiente con referencia, valor y contacto
 
 - `ElegibilidadService::bloqueoPorDocumento`: devuelve además `pago_pendiente {referencia, monto, moneda, fecha}` de la orden abierta.
-- `config/pagos.php`: `contacto {telefono, correo}` (env `PAGOS_CONTACTO_TELEFONO`, `PAGOS_CONTACTO_CORREO`).
+- **Datos del comercio: única fuente, la tabla `empresa`** (modelo `App\Models\Empresa`), que el admin ya edita en Panel → "Configurar datos de la empresa" y que ya usa la factura (`VentaPlanService.php:98`). No se crean variables de entorno ni se copian los datos a mano en la landing.
+  - Nuevo `ComercioPresenter`: `{razon_social, nit, direccion, telefono, correo}`. No expone `representante`.
+  - Nuevo `GET /api/comercio` (Sanctum, como el resto de la API de la landing): lo consume la landing para los textos legales y la página de resultado.
+  - El bloque `contacto` del 409 y de la orden sale del mismo presenter.
+  - Si la fila no existe: respaldo `config('pagos.correo_admin')` para el correo y el resto vacío.
 - `CheckoutApiController` / `CheckoutService`: el 409 `pago_pendiente` y `POST /checkout/cliente` incluyen ese bloque, `contacto` y el mensaje con la plantilla de la guía: "En este momento tu pago con referencia X por $Y se encuentra PENDIENTE de confirmación por parte de tu entidad financiera. Espera unos minutos y vuelve a consultar…".
 - `OrdenPagoPresenter`: añade `contacto` y `detalle_estado` (`cancelada_por_usuario` cuando la sesión trae la razón `?C`), sin crear estados nuevos.
 - Son campos aditivos: no rompen la landing actual. No exponen datos personales (referencia y valor de una orden, por documento).
@@ -225,8 +229,20 @@ Commits por fase con el formato del repo (`fix(...)` / `feat(...)`).
 **Del comercio**
 
 - Documento de preguntas frecuentes que envió Avalpay (L5).
-- NIT y razón social exacta; teléfono y correo de atención (B5, L1, L6).
+- **Revisar los datos de Panel → Empresa antes de certificar**, porque de ahí saldrán en la landing, en el mensaje de pago pendiente y en la factura (B5, L1, L6):
+  - **Razón social:** hoy dice "VitalFut", que es el nombre comercial. En los correos de Avalpay el comercio figura como "GRUPO MEDICO Y DEPORTIVO VITAL FUT SAS". En los textos legales debe ir la razón social registrada.
+  - **NIT:** confirmar que el registrado es el de la sociedad que firmó con el banco.
+  - Teléfono y correo: ya están y coinciden con los que publica la landing.
 - URL pública de pruebas del sitio y del webhook, y una cuenta de prueba para el analista.
+- Aprobar los textos legales (términos, tratamiento de datos, condiciones del débito). La guía deja su contenido a cargo del comercio; mientras no se aprueben, la landing muestra "Documento en revisión" (L6).
+- Confirmar con contabilidad si el servicio causa IVA. Hoy no se envía ningún impuesto a la pasarela; si aplica, la guía (punto 1) obliga a discriminarlo en cada pago.
+- Definir quién atiende reclamos y contracargos. Los cobros con token no llevan 3D Secure: ante un contracargo la responsabilidad es del comercio (punto 6 del correo de Avalpay).
+- Enviar a Avalpay, en el hilo y con copia a todos, las preguntas de la lista siguiente.
+
+**Del comercio, antes de producción (no bloquean la certificación)**
+
+- Cambiar la contraseña del usuario de servicio de la landing: estuvo versionada en el historial de git de ese repositorio.
+- Con las credenciales de producción que entregue Avalpay: `.env` del backend, `hostsPasarela` de la landing (L10) y tarea programada del hosting activa.
 
 **Preguntar a Avalpay en el hilo de correo**
 
