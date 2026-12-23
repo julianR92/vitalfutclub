@@ -183,6 +183,56 @@ Panel — `SuscripcionController::reintentarCobro`, `resources/views/suscripcion
 - Nuevos: `CodigosRechazoTest::esNoRecuperable`; cliente (indicador por operación, patrón de referencia, referencia devuelta distinta); checkout (409 con referencia, valor y contacto; documento por tipo; nombres; celular); sonda (barrido de tokens).
 - Documentación: `CLAUDE.md` (regla "Mensualidad rechazada", la precaución que hoy prohíbe invalidar en el rechazo, estado real de la landing), `docs/API_PAGOS.md` §6–7 y campos nuevos, `docs/INTEGRACION_LANDING_PAGOS.md`, nota de cambio en `docs/PLAN_PASARELA_PLACETOPAY.md`, `.env.example`. Subir `PAGOS_VERSION_TEXTOS` junto con la landing.
 
+### B12. Usuario de servicio de la landing con rol `admin` — **urgente, independiente de la certificación**
+
+Hallazgo del 23-12-2026, en la base local: el usuario con que la landing hace login en la API (`environment.username`) tiene `rol = admin`, `estado = 1` y 144 tokens sin expirar. Su contraseña viaja dentro del JavaScript público de la landing, porque la necesita para el login. En consecuencia, cualquier visitante puede extraerla y:
+
+- entrar al panel por el formulario de login como administrador: `User` no implementa `MustVerifyEmail`, así que el middleware `verified` no lo frena aunque su correo no esté verificado;
+- o usar el token de `/api/login` como `Bearer` contra las rutas web, que también están bajo `auth:sanctum`.
+
+Con eso se accede a los datos personales de todos los clientes, a las rutas `GET` que borran registros y al módulo de débito automático (cobrar, cancelar, registrar pagos). **Falta comprobar el rol en producción** (Panel → Usuarios).
+
+Corrección inmediata, sin código (ni la API ni la landing leen el rol de este usuario; `users.rol` es `varchar(20)`):
+
+```sql
+-- 1. Ver el rol actual (en producción)
+SELECT id, name, email, rol, estado FROM users WHERE email = 'api@vitalfutclub.com';
+
+-- 2. Quitarle el acceso al panel
+UPDATE users SET rol = 'servicio' WHERE email = 'api@vitalfutclub.com';
+
+-- 3. Borrar los tokens de API acumulados (la landing pide uno nuevo al cargar)
+DELETE FROM personal_access_tokens
+WHERE tokenable_type = 'App\\Models\\User'
+  AND tokenable_id = (SELECT id FROM users WHERE email = 'api@vitalfutclub.com');
+
+-- Para deshacer el paso 2:
+-- UPDATE users SET rol = 'admin' WHERE email = 'api@vitalfutclub.com';
+```
+
+`servicio` no figura en ningún `role:` de `routes/web.php`: solo le queda el dashboard vacío.
+
+Comprobado el 23-12-2026 en local, simulando el rol en memoria (sin guardar en la base):
+
+| Prueba | Resultado |
+|---|---|
+| `/api/user`, `/api/ciudades`, `/api/ciudades/{id}/planes`, `/api/staff`, `/api/planes/visibles` | 200: la landing sigue funcionando |
+| Las 35 rutas GET del panel protegidas por rol y sin parámetros | 403 en todas |
+| Rutas del panel con parámetros, rutas POST y endpoints de checkout | No ejecutadas; usan el mismo filtro de rol (panel) o ninguno (API) |
+
+Después de aplicarlo en producción:
+
+1. Abrir la landing y cargar los planes de una ciudad (confirma que la API responde).
+2. Intentar entrar al panel con ese usuario: solo debe verse el inicio vacío.
+3. Cambiarle la contraseña y volver a publicar la landing con la nueva: la actual pudo haber sido copiada mientras el usuario era admin.
+
+Endurecimiento con código:
+
+- `User::ROL_SERVICIO`; rechazarlo en el login web (Fortify `authenticateUsing`) y en el grupo del dashboard.
+- `AuthController::login`: token con `abilities` limitadas a la landing y borrar los tokens anteriores del usuario en cada login; definir `sanctum.expiration`.
+- Rutas web del panel: `auth:web` o sesión obligatoria, para que un token de API nunca sirva en el panel.
+- Test: el usuario de servicio recibe 403 en `/personas`, `/suscripciones` y `/users`, con sesión y con token.
+
 ## 4. Landing (resumen)
 
 El detalle está en `C:\projects\vitalfut-landing\PLAN_CERTIFICACION_AVALPAY.md`.
@@ -239,9 +289,17 @@ Commits por fase con el formato del repo (`fix(...)` / `feat(...)`).
 - Definir quién atiende reclamos y contracargos. Los cobros con token no llevan 3D Secure: ante un contracargo la responsabilidad es del comercio (punto 6 del correo de Avalpay).
 - Enviar a Avalpay, en el hilo y con copia a todos, las preguntas de la lista siguiente.
 
+**La certificación se hace sobre producción** (decisión del 23-12-2026: no hay planes visibles en la web ni débitos reales, así que el público no puede comprar). Cuidados mientras dure:
+
+- El analista necesita al menos un plan visible para comprar: crear planes de prueba con nombre inequívoco y valor mínimo, y ocultarlos al terminar. Mientras estén visibles, cualquiera puede comprarlos con una tarjeta de prueba.
+- No publicar planes reales hasta tener las credenciales de producción.
+- Usar documentos de prueba identificables, para poder borrar después personas, planes y facturas ficticias.
+- No dar al analista un usuario admin (vería los datos personales de los clientes reales): mostrar la cancelación del débito en una sesión técnica compartiendo pantalla.
+- Antes de cambiar a las credenciales de producción: dar de baja inmediata todos los débitos de prueba, para que sus tokens se invaliden en el ambiente de pruebas y el cron no intente cobrarlos contra la pasarela real.
+
 **Del comercio, antes de producción (no bloquean la certificación)**
 
-- Cambiar la contraseña del usuario de servicio de la landing: estuvo versionada en el historial de git de ese repositorio.
+- Rotar la contraseña del usuario de servicio después de aplicar B12. Estuvo versionada en `src/environments/enviroments.prod.ts` de la landing hasta el commit `687144f`; el repositorio es privado.
 - Con las credenciales de producción que entregue Avalpay: `.env` del backend, `hostsPasarela` de la landing (L10) y tarea programada del hosting activa.
 
 **Preguntar a Avalpay en el hilo de correo**
@@ -253,3 +311,4 @@ Commits por fase con el formato del repo (`fix(...)` / `feat(...)`).
 5. Tarjetas de prueba que simulen cada motivo de rechazo en collect (la página pública de tarjetas de prueba solo distingue "rechaza" y "pendiente").
 6. Registro de la URL de notificación y activación de la firma SHA-256.
 7. Informar que el reverso por API solo se usa de forma automática ante incidencias (pago aprobado que no se puede convertir en plan).
+8. Cómo y a qué correo notifican un contracargo, qué plazo hay para responder y qué soportes piden.
