@@ -14,6 +14,22 @@ use Illuminate\Support\Facades\Log;
  */
 class PlacetoPayClient
 {
+    /** Valores que la pasarela admite en metadata.initiatorIndicator. */
+    const INDICADORES = [
+        'AGENT',
+        'CARDHOLDER_COF',
+        'CARDHOLDER_RECURRING_VARIABLE_AMOUNT',
+        'CARDHOLDER_RECURRING_FIXED_AMOUNT',
+        'CARDHOLDER_WITH_INSTALLMENTS',
+        'MERCHANT_COF',
+        'MERCHANT_RECURRING_VARIABLE_AMOUNT',
+        'MERCHANT_RECURRING_FIXED_AMOUNT',
+        'MERCHANT_WITH_INSTALLMENTS',
+    ];
+
+    /** Referencia de pago que exige la certificación: alfanumérica, máximo 32. */
+    const PATRON_REFERENCIA = '/^[A-Za-z0-9]{1,32}$/';
+
     /** @var array */
     private $config;
 
@@ -30,12 +46,13 @@ class PlacetoPayClient
      * Sesión de pago único: el pagador es redirigido a processUrl.
      *
      * $datos: referencia, descripcion, total, pagador (persona), return_url,
-     *         cancel_url, ip, user_agent, expira (Carbon), items?, campos?
+     *         cancel_url, ip, user_agent, expira (Carbon), items?, campos?,
+     *         iniciador? (metadata.initiatorIndicator)
      */
     public function crearSesionPago(array $datos): RespuestaPasarela
     {
         $pago = [
-            'reference' => (string) $datos['referencia'],
+            'reference' => $this->referencia($datos['referencia']),
             'description' => $this->recortar($datos['descripcion'] ?? '', 250),
             'amount' => $this->monto($datos['total']),
             'allowPartial' => false,
@@ -55,7 +72,7 @@ class PlacetoPayClient
     public function crearSesionSuscripcion(array $datos): RespuestaPasarela
     {
         $suscripcion = [
-            'reference' => (string) $datos['referencia'],
+            'reference' => $this->referencia($datos['referencia']),
             'description' => $this->recortar($datos['descripcion'] ?? '', 250),
         ];
 
@@ -72,7 +89,7 @@ class PlacetoPayClient
      * Cobro con tarjeta tokenizada, de servidor a servidor.
      *
      * $datos: token, referencia, descripcion, total, pagador (persona),
-     *         ip?, user_agent?
+     *         ip?, user_agent?, iniciador? (metadata.initiatorIndicator)
      *
      * La pasarela no repite el cargo si recibe la misma referencia, total y
      * moneda dentro de 24 horas: ante un error de red se debe reenviar la
@@ -84,14 +101,14 @@ class PlacetoPayClient
             'locale' => $this->config['locale'] ?? 'es_CO',
             'payer' => $this->persona($datos['pagador'] ?? []),
             'payment' => [
-                'reference' => (string) $datos['referencia'],
+                'reference' => $this->referencia($datos['referencia']),
                 'description' => $this->recortar($datos['descripcion'] ?? '', 250),
                 'amount' => $this->monto($datos['total']),
             ],
             'instrument' => ['token' => ['token' => (string) $datos['token']]],
             'ipAddress' => $this->ip($datos['ip'] ?? null),
-            'userAgent' => $this->recortar($datos['user_agent'] ?? ($this->config['user_agent_servidor'] ?? 'VitalFut-Core'), 255),
-        ];
+            'userAgent' => $this->recortar(($datos['user_agent'] ?? null) ?: ($this->config['user_agent_servidor'] ?? 'VitalFut-Core'), 255),
+        ] + $this->metadata($datos);
 
         return $this->enviar('collect', '/api/collect', $cuerpo, $datos['referencia']);
     }
@@ -113,6 +130,64 @@ class PlacetoPayClient
         $cuerpo = ['internalReference' => $internalReference, 'action' => 'reverse'];
 
         return $this->enviar('reverse', '/api/transaction', $cuerpo, 'internalReference '.$internalReference);
+    }
+
+    /* ---------------------------------------------------------------------
+     | Indicador MIT / CIT
+     | ------------------------------------------------------------------ */
+
+    /**
+     * Indicador configurado para una operación (placetopay.indicadores):
+     * sesion_suscripcion, primer_cobro, cobro_recurrente o sesion_pago.
+     * null = esa operación no lo envía.
+     *
+     * Quien inicia un cobro lo pide ANTES de cambiar nada: un valor mal
+     * configurado debe detener la operación, no dejarla a medias.
+     *
+     * @throws \InvalidArgumentException si el valor configurado no es admitido
+     */
+    public function indicador(string $operacion): ?string
+    {
+        return $this->indicadorValido($this->config['indicadores'][$operacion] ?? null, 'placetopay.indicadores.'.$operacion);
+    }
+
+    /** @throws \InvalidArgumentException */
+    private function indicadorValido($valor, string $origen): ?string
+    {
+        $valor = strtoupper(trim((string) $valor));
+
+        if ($valor === '') {
+            return null;
+        }
+
+        if (! in_array($valor, self::INDICADORES, true)) {
+            // La pasarela rechaza cualquier valor fuera de su lista.
+            throw new \InvalidArgumentException('Indicador de iniciador no admitido por la pasarela en '.$origen.': "'.$valor.'".');
+        }
+
+        return $valor;
+    }
+
+    /** `metadata` va en la raíz de la petición, al nivel de `auth` y `payment`. */
+    private function metadata(array $datos): array
+    {
+        $indicador = $this->indicadorValido($datos['iniciador'] ?? null, 'la petición');
+
+        return $indicador === null ? [] : ['metadata' => ['initiatorIndicator' => $indicador]];
+    }
+
+    /**
+     * @throws \InvalidArgumentException si la referencia no es alfanumérica de 1 a 32 caracteres
+     */
+    private function referencia($referencia): string
+    {
+        $referencia = (string) $referencia;
+
+        if (preg_match(self::PATRON_REFERENCIA, $referencia) !== 1) {
+            throw new \InvalidArgumentException('Referencia de pago no válida para la pasarela (alfanumérica, máximo 32): "'.$referencia.'".');
+        }
+
+        return $referencia;
     }
 
     /* ---------------------------------------------------------------------
@@ -217,7 +292,7 @@ class PlacetoPayClient
             $cuerpo['fields'] = $datos['campos'];
         }
 
-        return $cuerpo;
+        return $cuerpo + $this->metadata($datos);
     }
 
     /** Persona en el formato de la pasarela; omite los campos vacíos. */
@@ -282,6 +357,13 @@ class PlacetoPayClient
 
         $inicio = microtime(true);
         $contexto = ['operacion' => $operacion, 'referencia' => $referencia];
+
+        // Evidencia del indicador MIT/CIT: se lee del cuerpo que realmente se
+        // envía, no de la configuración. Las operaciones sin indicador
+        // (consulta, invalidate, reverse) no llevan el campo.
+        if (isset($cuerpo['metadata']['initiatorIndicator'])) {
+            $contexto['initiatorIndicator'] = $cuerpo['metadata']['initiatorIndicator'];
+        }
 
         try {
             $respuesta = Http::timeout((int) ($this->config['timeout'] ?? 20))

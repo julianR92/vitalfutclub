@@ -22,11 +22,21 @@ return [
     // Un mismo ajuste controla las dos cosas: no existe "visible pero no pagable".
     'tipos_web' => array_values(array_filter(array_map('trim', explode(',', (string) env('PAGOS_TIPOS_WEB', 'suscripcion'))))),
 
-    // Débito automático: cobros automáticos por ciclo (el del día de cobro
-    // cuenta) y días entre uno y otro. Con 3 y 3: día 0, día 3 y día 6.
-    // Agotados, el cobro queda pendiente para gestionarlo desde el panel.
-    'reintentos_max' => max(1, (int) env('PAGOS_REINTENTOS_MAX', 3)),
+    // Débito automático: intentos de cobro por ciclo (el del día de cobro y
+    // los "cobrar ahora" del panel cuentan) y días entre uno y otro. Con 3 y
+    // 3: día 0, día 3 y día 6. Al agotarlos se invalida la tarjeta.
+    // La certificación de la pasarela exige un MÁXIMO de 3: no se puede subir.
+    'reintentos_max' => min(3, max(1, (int) env('PAGOS_REINTENTOS_MAX', 3))),
     'reintento_intervalo_dias' => max(1, (int) env('PAGOS_REINTENTO_INTERVALO_DIAS', 3)),
+
+    // Códigos de rechazo que NO admiten reintento (tarjeta robada, perdida,
+    // vencida, bloqueada, inválida...): se invalida la tarjeta al primer
+    // rechazo. Lista separada por comas; se cambia sin desplegar. Además del
+    // código se revisa el texto de la pasarela (CodigosRechazo::esNoRecuperable).
+    'rechazos_no_recuperables' => array_values(array_filter(array_map('trim', explode(',', (string) env(
+        'PAGOS_RECHAZOS_NO_RECUPERABLES',
+        '04,07,14,15,33,34,36,41,43,54,59,62,78'
+    ))), 'strlen')),
 
     // Valor mínimo (COP) al que se puede dejar un cobro con descuento.
     'cobro_minimo' => max(1, (int) env('PAGOS_COBRO_MINIMO', 1000)),

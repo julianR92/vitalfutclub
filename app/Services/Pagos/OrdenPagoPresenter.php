@@ -38,6 +38,9 @@ class OrdenPagoPresenter
             'es_final' => $orden->esFinal(),
             'tipo' => $orden->tipo,
             'mensaje' => self::mensaje($orden),
+            // Matiz del estado sin crear estados nuevos: "cancelada_por_usuario"
+            // cuando el pagador desistió en la pasarela.
+            'detalle_estado' => self::detalleEstado($orden),
             'referencia' => $orden->referencia,
             'fecha' => optional($orden->resuelta_at ?: $orden->created_at)->toIso8601String(),
             'moneda' => $orden->moneda,
@@ -51,7 +54,9 @@ class OrdenPagoPresenter
             'pago' => $pago ? [
                 'estado' => $pago->estado,
                 'autorizacion' => $pago->autorizacion,
-                'franquicia' => $pago->metodo_pago ?: $pago->franquicia,
+                // Mismo nombre que en "tarjeta inscrita" (la pasarela dice
+                // "Master" en el pago y "Mastercard" en la tarjeta).
+                'franquicia' => Franquicias::nombre($pago->franquicia, $pago->metodo_pago),
                 'banco' => $pago->banco,
                 'ultimos_digitos' => $pago->ultimos_digitos,
                 'fecha' => optional($pago->fecha_aprobacion)->toIso8601String(),
@@ -66,6 +71,8 @@ class OrdenPagoPresenter
             'process_url' => $puedeContinuar ? $orden->process_url : null,
             'expira_en' => optional($orden->expira_en)->toIso8601String(),
             'puede_reintentar' => in_array($orden->estado, [OrdenPago::ESTADO_RECHAZADA, OrdenPago::ESTADO_EXPIRADA], true),
+            // A dónde acudir por este pago (Panel → Empresa).
+            'contacto' => ComercioPresenter::contacto(),
         ];
 
         if ($orden->esSuscripcion()) {
@@ -101,6 +108,23 @@ class OrdenPagoPresenter
         return $datos;
     }
 
+    /** Razón "?C" de la pasarela: el pagador canceló la sesión ("No deseo continuar"). */
+    const RAZON_CANCELADA_POR_USUARIO = '?C';
+
+    private static function detalleEstado(OrdenPago $orden): ?string
+    {
+        if ($orden->estado !== OrdenPago::ESTADO_RECHAZADA) {
+            return null;
+        }
+
+        $cancelada = TransaccionPago::where('orden_id', $orden->id)
+            ->whereIn('operacion', [TransaccionPago::OP_SESION_PAGO, TransaccionPago::OP_SESION_TOKEN])
+            ->where('razon', self::RAZON_CANCELADA_POR_USUARIO)
+            ->exists();
+
+        return $cancelada ? 'cancelada_por_usuario' : null;
+    }
+
     /** Mensaje para el cliente; los detalles internos se quedan en la auditoría. */
     private static function mensaje(OrdenPago $orden): string
     {
@@ -116,7 +140,12 @@ class OrdenPagoPresenter
             case OrdenPago::ESTADO_ERROR:
                 return 'Tu pago presentó una novedad. Nuestro equipo la está revisando y te contactará; no intentes pagar de nuevo por ahora.';
             case OrdenPago::ESTADO_PROCESANDO:
-                return 'Tu pago está siendo validado por la entidad financiera. Te avisaremos por correo cuando termine; no realices un nuevo pago.';
+                // Plantilla de la guía de certificación: referencia, valor y contacto.
+                return $orden->referencia
+                    ? ComercioPresenter::mensajePagoPendiente([
+                        'referencia' => $orden->referencia, 'monto' => $orden->monto_total, 'moneda' => $orden->moneda,
+                    ]).' Te avisaremos por correo cuando termine.'
+                    : 'Tu pago está siendo validado por la entidad financiera. Te avisaremos por correo cuando termine; no realices un nuevo pago.';
             default:
                 return 'Estamos esperando la confirmación de tu pago.';
         }

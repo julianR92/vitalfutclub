@@ -48,6 +48,7 @@
                                         <th class="px-3 py-2">Plan</th>
                                         <th class="px-3 py-2">Tipo</th>
                                         <th class="px-3 py-2">Valor</th>
+                                        <th class="px-3 py-2">Autorización / CUS</th>
                                         <th class="px-3 py-2">Estado</th>
                                         <th class="px-3 py-2">Detalle</th>
                                     </tr>
@@ -63,7 +64,8 @@
                                             </td>
                                             <td class="px-3 py-2">{{ optional($orden->plan)->nombre_plan }}</td>
                                             <td class="px-3 py-2">{{ $orden->tipo === 'suscripcion' ? 'Débito automático' : 'Pago único' }}</td>
-                                            <td class="px-3 py-2">{{ $pesos($orden->monto_total) }}</td>
+                                            <td class="px-3 py-2 whitespace-nowrap">{{ $orden->moneda ?: 'COP' }} {{ $pesos($orden->monto_total) }}</td>
+                                            <td class="px-3 py-2">{{ optional($orden->transacciones->where('estado', 'aprobado')->whereIn('operacion', ['sesion_pago', 'collect'])->first())->autorizacion ?: '—' }}</td>
                                             <td class="px-3 py-2"><span class="px-2 py-1 rounded text-xs {{ $colores[$orden->estado] ?? '' }}">{{ $orden->estado }}</span></td>
                                             <td class="px-3 py-2 text-xs">
                                                 {{ $orden->mensaje }}
@@ -73,7 +75,7 @@
                                             </td>
                                         </tr>
                                     @empty
-                                        <tr><td colspan="8" class="px-3 py-6 text-center text-gray-500">No hay pagos para mostrar.</td></tr>
+                                        <tr><td colspan="9" class="px-3 py-6 text-center text-gray-500">No hay pagos para mostrar.</td></tr>
                                     @endforelse
                                 </tbody>
                             </table>

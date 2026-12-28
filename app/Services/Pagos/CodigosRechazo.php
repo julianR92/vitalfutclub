@@ -73,6 +73,12 @@ class CodigosRechazo
         // Código desconocido: si la pasarela dio un texto que explica algo, se usa.
         $texto = rtrim(trim((string) $mensaje), '.');
 
+        // Salvo que hable de robo, pérdida, fraude o retención de la tarjeta:
+        // ese detalle no se le muestra a quien está pagando.
+        if (preg_match(self::PATRON_RESERVADO, $texto) === 1) {
+            return self::GENERICO_BANCO;
+        }
+
         if (self::esDescriptivo($texto, $codigo)) {
             return $texto;
         }
@@ -80,6 +86,63 @@ class CodigosRechazo
         return $codigo !== ''
             ? 'El banco no autorizó el cobro (código '.$codigo.')'
             : 'El banco no autorizó el cobro';
+    }
+
+    /**
+     * Códigos que se tratan como NO recuperables cuando la configuración no
+     * trae una lista (pagos.rechazos_no_recuperables). Es una aproximación
+     * por el significado ISO 8583 de cada código; la tabla oficial la define
+     * la pasarela.
+     */
+    const NO_RECUPERABLES = ['04', '07', '14', '15', '33', '34', '36', '41', '43', '54', '59', '62', '78'];
+
+    /**
+     * Textos de la pasarela que identifican una tarjeta que no se puede
+     * volver a cobrar. Las palabras ambiguas ("inválida", "cancelada") solo
+     * cuentan si el texto habla de la tarjeta: "Transacción inválida" es un
+     * rechazo corriente.
+     */
+    const PATRON_TARJETA = '/\b(tarjeta|card)\b/iu';
+    const PATRON_ESTADO_TARJETA = '/\b(robad[ao]|perdid[ao]|extraviad[ao]|vencid[ao]|expirad[ao]|caducad[ao]|bloquead[ao]|cancelad[ao]|inv[aá]lid[ao]|stolen|lost|expired|restricted|invalid)\b/iu';
+    /** Textos de la pasarela que no se le muestran al cliente (ver describir). */
+    const PATRON_RESERVADO = '/\b(robad[ao]|robo|perdid[ao]|extraviad[ao]|fraude|stolen|lost|fraud|retenci[oó]n|retener|retenga|capturar|uso\s+restringido|pick\s*up)\b/iu';
+
+    const PATRON_RETENCION ='/\b(retenci[oó]n|retener|retenga|capturar|uso\s+restringido|pick\s*up)\b/iu';
+
+    /**
+     * true si el rechazo indica que la tarjeta NO debe volver a intentarse
+     * (robada, perdida, vencida, bloqueada, cancelada, inválida, con orden de
+     * retención o de uso restringido). Las marcas exigen invalidar el token
+     * al primer rechazo de este tipo, sin reintentos.
+     *
+     * Primero decide el código; si no está en la lista, el texto que envió
+     * la pasarela (el original, no el traducido para el cliente).
+     *
+     * @param  string|null  $razon         código devuelto por la pasarela
+     * @param  string|null  $mensajeCrudo  texto original de la pasarela
+     */
+    public static function esNoRecuperable(?string $razon, ?string $mensajeCrudo = null): bool
+    {
+        $codigo = strtoupper(trim((string) $razon));
+        $lista = config('pagos.rechazos_no_recuperables');
+        $lista = is_array($lista) ? $lista : self::NO_RECUPERABLES;
+
+        if ($codigo !== '' && in_array($codigo, array_map('strtoupper', array_map('strval', $lista)), true)) {
+            return true;
+        }
+
+        $texto = trim((string) $mensajeCrudo);
+
+        if ($texto === '' || strtoupper($texto) === $codigo) {
+            return false;
+        }
+
+        if (preg_match(self::PATRON_RETENCION, $texto) === 1) {
+            return true;
+        }
+
+        return preg_match(self::PATRON_TARJETA, $texto) === 1
+            && preg_match(self::PATRON_ESTADO_TARJETA, $texto) === 1;
     }
 
     /** true si el texto de la pasarela dice algo más que el propio código. */

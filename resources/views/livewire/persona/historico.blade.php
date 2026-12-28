@@ -149,6 +149,78 @@
                         </div>
                     </div>
                 </section>
+                {{-- Pagos hechos por la página web: los últimos 5, con lo que pide la pasarela. --}}
+                @php
+                    $estadosPago = [
+                        'aprobado' => ['Aprobado', 'bg-green-100 text-green-800'],
+                        'rechazado' => ['Rechazado', 'bg-red-100 text-red-800'],
+                        'pendiente' => ['Pendiente', 'bg-yellow-100 text-yellow-800'],
+                        'error' => ['En revisión', 'bg-yellow-100 text-yellow-800'],
+                        'reembolsado' => ['Reembolsado', 'bg-gray-100 text-gray-800'],
+                    ];
+                    $estadosDebito = [
+                        'activa' => 'Activo', 'en_mora' => 'Plan suspendido por un cobro rechazado',
+                        'cancelacion_programada' => 'Sin más cobros; activo hasta el fin del periodo pagado',
+                        'cancelada' => 'Dado de baja', 'finalizada' => 'Finalizado',
+                    ];
+                @endphp
+                @if ($debito || $pagosEnLinea->isNotEmpty())
+                <section class="bg-white dark:bg-gray-900">
+                    <div class="container px-6 py-7 mx-auto">
+                        <div class="bg-slate-100/50 py-1 px-3 border-solid border-b rounded-lg">
+                            <x-titulo titulo="Mis pagos en línea"></x-titulo>
+                        </div>
+                        <div class="p-4 text-sm">
+                            @if ($debito)
+                                <p class="mb-2">
+                                    <b>Débito automático:</b> {{ optional($debito->plan)->nombre_plan }} —
+                                    {{ $estadosDebito[$debito->estado] ?? $debito->estado }}.
+                                    @if ($debito->token && $debito->token->estaActivo())
+                                        <b>Tarjeta inscrita:</b> {{ $debito->token->descripcion }}.
+                                    @elseif ($debito->token)
+                                        La tarjeta {{ $debito->token->descripcion }} ya no está inscrita.
+                                    @endif
+                                    @if ($debito->proximo_cobro)
+                                        <b>Próximo cobro:</b> {{ $debito->proximo_cobro->toDateString() }}.
+                                    @elseif ($debito->esVigente() && $debito->fecha_fin)
+                                        <b>Activo hasta:</b> {{ $debito->fecha_fin->toDateString() }}.
+                                    @endif
+                                </p>
+                            @endif
+                            <div class="overflow-x-auto">
+                                <table class="w-full text-sm">
+                                    <thead>
+                                        <tr class="bg-gray-50 text-left text-xs uppercase text-gray-600">
+                                            <th class="px-3 py-2">Fecha y hora</th>
+                                            <th class="px-3 py-2">Referencia</th>
+                                            <th class="px-3 py-2">Autorización / CUS</th>
+                                            <th class="px-3 py-2">Estado</th>
+                                            <th class="px-3 py-2">Valor</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody class="divide-y">
+                                        @forelse ($pagosEnLinea as $pago)
+                                            <tr>
+                                                <td class="px-3 py-2 whitespace-nowrap">{{ optional($pago->fecha_aprobacion ?: $pago->created_at)->format('Y-m-d H:i') }}</td>
+                                                <td class="px-3 py-2">{{ $pago->referencia }}</td>
+                                                <td class="px-3 py-2">{{ $pago->autorizacion ?: '—' }}</td>
+                                                <td class="px-3 py-2">
+                                                    <span class="px-2 py-1 rounded text-xs {{ $estadosPago[$pago->estado][1] ?? 'bg-gray-100 text-gray-800' }}">{{ $estadosPago[$pago->estado][0] ?? $pago->estado }}</span>
+                                                    @if ($pago->estado === 'rechazado' && $pago->mensaje)<br><span class="text-xs text-gray-500">{{ $pago->mensaje }}</span>@endif
+                                                </td>
+                                                <td class="px-3 py-2 whitespace-nowrap">{{ $pago->moneda ?: 'COP' }} ${{ number_format((float) $pago->monto, 0, ',', '.') }}</td>
+                                            </tr>
+                                        @empty
+                                            <tr><td colspan="5" class="px-3 py-6 text-center text-gray-500">Aún no tienes pagos en línea.</td></tr>
+                                        @endforelse
+                                    </tbody>
+                                </table>
+                            </div>
+                            <p class="text-xs text-gray-500">Se muestran tus últimos 5 pagos en línea. Si tienes dudas sobre alguno, comunícate con nosotros e indica la referencia.</p>
+                        </div>
+                    </div>
+                </section>
+                @endif
             </div>
         </div>
         @push('js')

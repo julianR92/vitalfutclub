@@ -22,11 +22,15 @@ class SuscripcionCobro extends Model
     const ESTADO_PROGRAMADO = 'programado';
     const ESTADO_EN_PROCESO = 'en_proceso'; // intento enviado, sin respuesta final
     const ESTADO_APROBADO = 'aprobado';
-    const ESTADO_FALLIDO = 'fallido';       // agotó los cobros automáticos; sigue pendiente de pago
+    const ESTADO_FALLIDO = 'fallido';       // FINAL: agotó los intentos o el rechazo no admite reintento
     const ESTADO_CANCELADO = 'cancelado';
 
-    /** Estados en los que el cobro todavía se debe (se puede cobrar o recibir el pago). */
-    const ESTADOS_PENDIENTES = [self::ESTADO_PROGRAMADO, self::ESTADO_FALLIDO];
+    /**
+     * Estados en los que el cobro todavía se debe (se puede cobrar o recibir
+     * el pago). "fallido" ya no lo es: al fallar de forma definitiva se
+     * invalida la tarjeta y el débito termina (certificación de la pasarela).
+     */
+    const ESTADOS_PENDIENTES = [self::ESTADO_PROGRAMADO];
 
     const MEDIO_TARJETA = 'tarjeta';
 
@@ -103,7 +107,7 @@ class SuscripcionCobro extends Model
         return $this->concepto === self::CONCEPTO_MENSUALIDAD;
     }
 
-    /** Sin pagar todavía: programado o con los cobros automáticos agotados. */
+    /** Sin pagar todavía y aún cobrable: programado (a tiempo o en reintento). */
     public function estaPendiente(): bool
     {
         return in_array($this->estado, self::ESTADOS_PENDIENTES, true);

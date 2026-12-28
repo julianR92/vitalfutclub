@@ -86,6 +86,7 @@ export interface OrdenPago {
   es_final: boolean;
   tipo: 'suscripcion' | 'pago_unico';
   mensaje: string;
+  detalle_estado: 'cancelada_por_usuario' | null;   // matiz de "rechazada"
   referencia: string;
   fecha: string;
   moneda: 'COP';
@@ -98,9 +99,18 @@ export interface OrdenPago {
   process_url: string | null;
   expira_en: string | null;
   puede_reintentar: boolean;
+  contacto: ContactoComercio;                         // mostrar en pendiente, procesando y error
 }
 
-export interface ErrorApi { success: false; code?: string; message: string; errors?: Record<string, string[]>; }
+export interface ContactoComercio { telefono: string | null; correo: string | null; }
+export interface PagoPendiente { referencia: string; monto: number; moneda: string; fecha: string | null; }
+export interface Comercio { razon_social: string | null; nit: string | null; direccion: string | null; telefono: string | null; correo: string | null; }
+
+export interface ErrorApi {
+  success: false; code?: string; message: string; errors?: Record<string, string[]>;
+  pago_pendiente?: PagoPendiente;   // solo en el 409 pago_pendiente
+  contacto?: ContactoComercio;      // ídem
+}
 ```
 
 ## 3. Servicio (`PlanesService` o un `PagosService` nuevo)
@@ -230,7 +240,7 @@ Páginas nuevas enlazadas desde el checkout y el pie de página:
 
 - Términos y condiciones de la compra (incluye la frase del comprobante: "una vez cancelado no es reembolsable ni congelable", si sigue vigente).
 - Política de tratamiento de datos personales (Ley 1581 de 2012).
-- Condiciones del débito automático: valor por mes, día de cobro, permanencia, preaviso de cancelación, qué pasa si el cobro falla (el plan se suspende desde el primer rechazo; se reintenta cada 3 días hasta 3 veces; si no se logra, el plan sigue suspendido y la tarjeta inscrita hasta que el cliente pague —también puede hacerlo en la sede— o cancele) y cómo cancelar.
+- Condiciones del débito automático: valor por mes, día de cobro, permanencia, preaviso de cancelación y qué pasa si el cobro falla: el plan se suspende desde el primer rechazo; se hacen hasta 3 intentos (días 0, 3 y 6); si los 3 fallan, o el banco indica que la tarjeta ya no se puede cobrar (vencida, bloqueada, reportada), se da de baja el plan y se eliminan los datos de la tarjeta, y el cliente puede inscribirse de nuevo; si lo que falla es el seguro, se elimina la tarjeta y el plan termina al final del mes ya pagado. Mientras el cobro está en reintento también se puede pagar en la sede.
 
 La versión aceptada se guarda en cada orden (`PAGOS_VERSION_TEXTOS` en el backend): al cambiar los textos, avisar para subir la versión.
 
@@ -245,3 +255,19 @@ La versión aceptada se guarda en cada orden (`PAGOS_VERSION_TEXTOS` en el backe
 - [ ] Recargar la página de resultado: no cambia nada ni repite cobros.
 - [ ] Sin datos personales en `localStorage` después de pagar.
 - [ ] El token de servicio no aparece en peticiones a otros dominios.
+
+## 8. Certificación Avalpay/PlacetoPay (24-12-2026)
+
+Cambios del backend que la landing debe reflejar. El detalle por archivo está en `PLAN_CERTIFICACION_AVALPAY.md` del repositorio de la landing; el contrato, en [API_PAGOS.md](API_PAGOS.md).
+
+| Qué | Dónde llega | Qué hace la landing |
+|---|---|---|
+| Resumen completo en todos los estados | `referencia`, `estado`, `fecha`, `moneda`, `monto_total` de la orden | Mostrarlos también en rechazada, expirada, pendiente, procesando y error. |
+| Cancelación del usuario | `detalle_estado: "cancelada_por_usuario"` | Rotular "Cancelado por el usuario" (la orden sigue llegando `rechazada`). |
+| Contacto del comercio | `contacto` en la orden, en el 409 `pago_pendiente` y en `POST /checkout/cliente` | Mostrarlo en pendiente, procesando, error y en el aviso de pago pendiente. No escribirlo a mano. |
+| Pago pendiente | `pago_pendiente {referencia, monto, moneda, fecha}` + `message` con la plantilla de la pasarela | Mostrar el mensaje, la referencia, el valor y el contacto. |
+| Datos del comercio | `GET /comercio` | Razón social, NIT, dirección, teléfono y correo de los textos legales y de la página de resultado. |
+| Validaciones | Documento por tipo, nombres solo letras, celular `^3[0-9]{9}$` | Las mismas reglas en el formulario (ver API_PAGOS.md §4). |
+| Token de servicio | Vence a las 12 horas (`SANCTUM_EXPIRATION`) | Nada nuevo: el interceptor ya repite el login ante un 401. |
+
+Pendientes que no dependen del código: logo oficial de Avalpay en el resumen previo al pago, página de preguntas frecuentes con el documento de Avalpay, textos legales aprobados y host real de la pasarela al salir a producción.

@@ -6,6 +6,7 @@ use App\Models\PasarelaPago;
 use App\Models\TransaccionPago;
 use App\Services\Pagos\PlacetoPay\RespuestaPasarela;
 use Carbon\Carbon;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Persistencia de cada operación con la pasarela en transacciones_pago.
@@ -14,6 +15,9 @@ use Carbon\Carbon;
  */
 class RegistroTransacciones
 {
+    /** Marca en transacciones_pago.razon: la pasarela devolvió otra referencia. */
+    const RAZON_REFERENCIA = 'REF_DISTINTA';
+
     /** @var int|null */
     private $pasarelaId;
 
@@ -100,6 +104,55 @@ class RegistroTransacciones
         $transaccion->save();
 
         return $transaccion;
+    }
+
+    /**
+     * La referencia que devuelve la pasarela debe ser la misma que se envió y
+     * se guardó (requisito de la certificación). Si es otra, el resultado NO
+     * se aplica: la transacción queda marcada para revisión manual, se audita
+     * y se avisa a administración una sola vez.
+     *
+     * Una respuesta sin referencia (p. ej. un cobro aún pendiente) no se
+     * puede comparar y se acepta.
+     *
+     * @param  string  $entidad    'cobro' u 'orden' (dueño del rastro de auditoría)
+     * @return bool false si NO coincide
+     */
+    public function referenciaCoincide(TransaccionPago $transaccion, RespuestaPasarela $respuesta, string $entidad, int $entidadId): bool
+    {
+        $devuelta = $respuesta->referenciaPago();
+
+        if ($devuelta === null || $devuelta === (string) $transaccion->referencia) {
+            return true;
+        }
+
+        $yaReportada = $transaccion->razon === self::RAZON_REFERENCIA;
+
+        $transaccion->forceFill([
+            'estado' => TransaccionPago::ESTADO_ERROR,
+            'razon' => self::RAZON_REFERENCIA,
+            'mensaje' => mb_substr('La pasarela devolvió la referencia "'.$devuelta.'"; se esperaba "'.$transaccion->referencia.'". Requiere revisión manual', 0, 255),
+            'response_data' => $respuesta->paraGuardar(),
+        ])->save();
+
+        if (! $yaReportada) {
+            $this->reportarReferenciaDistinta($entidad, $entidadId, (string) $transaccion->referencia, $devuelta, $respuesta->requestId());
+        }
+
+        return false;
+    }
+
+    /** Auditoría, log y aviso a administración de una referencia que no coincide. */
+    public function reportarReferenciaDistinta(string $entidad, int $entidadId, string $esperada, string $recibida, ?int $requestId, string $origen = 'respuesta de la pasarela'): void
+    {
+        $detalle = ['esperada' => $esperada, 'recibida' => mb_substr($recibida, 0, 100), 'request_id' => $requestId, 'origen' => $origen];
+
+        AuditoriaPagos::registrar($entidad, $entidadId, 'referencia_no_coincide', null, null, $detalle);
+        Log::channel('pagos')->error('Referencia devuelta distinta a la enviada', ['entidad' => $entidad, 'id' => $entidadId] + $detalle);
+
+        app(NotificadorPagos::class)->avisarAdmin('Referencia de pago no coincide - VitalFut', 'La '.$origen.' trae la referencia "'.$detalle['recibida']
+            .'" pero la operación guardada es "'.$esperada.'" ('.$entidad.' '.$entidadId.($requestId ? ', requestId '.$requestId : '')
+            .'). No se aplicó ningún resultado: revisar en la consola de la pasarela y en el panel antes de hacer algo más.');
     }
 
     /** La pasarela no respondió: el resultado real se desconoce. */

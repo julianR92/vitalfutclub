@@ -15,6 +15,8 @@ Decisiones ya confirmadas contigo: reintentos 1 por día x 3 días **con acceso*
 
 > **Cambio del 21-12-2026 (reemplaza la política de reintentos de arriba y de §5.2):** el plan se **suspende desde el primer rechazo**; los cobros automáticos son 3, **uno cada 3 días**; agotados **no hay baja**: el débito queda en mora con la tarjeta inscrita hasta que desde el panel se cobre, se reciba el pago por otro medio o se cancele. Un rechazo nunca elimina la tarjeta (solo se da de baja al terminar el débito o con la baja inmediata). Se añadieron el pago recibido en sede, el descuento sobre la mensualidad pendiente y la página de auditoría del módulo. Detalle vigente en `docs/API_PAGOS.md` §6 y §7.
 
+> **Cambio del 24-12-2026 (certificación Avalpay; reemplaza la nota del 21-12-2026 y los párrafos "Tercer fallo" y "Seguro" de §5.2):** la pasarela exige **máximo 3 intentos por cobro e invalidar el token al tercero**, y hacerlo al **primer** rechazo cuando el motivo no es recuperable (tarjeta robada, perdida, vencida, bloqueada, inválida…). Por eso: tercer rechazo de la mensualidad, o primer rechazo no recuperable → cobro `fallido` (estado final), token invalidado y débito `cancelada`; el cliente se reinscribe por la web. Seguro o multa en la misma situación → token invalidado y el plan termina al final del mes ya pagado. El "cobrar ahora" del panel cuenta dentro de los 3 intentos; el pago en sede y el descuento solo aplican mientras el cobro está en reintento. La landing **ya no** termina en WhatsApp: crea la orden y redirige a la pasarela. Detalle y evidencias: [PLAN_CERTIFICACION_AVALPAY.md](PLAN_CERTIFICACION_AVALPAY.md) y [API_PAGOS.md](API_PAGOS.md) §6–7.
+
 ## 2. Qué dice la documentación de PlacetoPay (verificado)
 
 | Tema | Hecho |

@@ -19,11 +19,15 @@ class CheckoutException extends RuntimeException
     /** @var array */
     public $errores;
 
-    public function __construct(string $mensaje, int $httpStatus = 422, string $codigo = 'solicitud_invalida', array $errores = [])
+    /** @var array campos extra de la respuesta (p. ej. pago_pendiente y contacto) */
+    public $extra;
+
+    public function __construct(string $mensaje, int $httpStatus = 422, string $codigo = 'solicitud_invalida', array $errores = [], array $extra = [])
     {
         parent::__construct($mensaje);
         $this->httpStatus = $httpStatus;
         $this->codigo = $codigo;
         $this->errores = $errores;
+        $this->extra = $extra;
     }
 }

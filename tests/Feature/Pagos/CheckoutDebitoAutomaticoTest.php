@@ -221,7 +221,7 @@ class CheckoutDebitoAutomaticoTest extends TestCase
         // Cobro del mes 1 con el token y el valor promocional.
         $this->assertCount(1, $this->p2pCobros);
         $this->assertSame(75000, $this->p2pCobros[0]['total']);
-        $this->assertSame($orden->referencia.'-C1', $this->p2pCobros[0]['reference']);
+        $this->assertSame($orden->referencia.'C1', $this->p2pCobros[0]['reference']);
 
         // Token cifrado en BD y nunca en transacciones ni auditoría.
         $crudo = DB::table('tokens_pago')->value('token');

@@ -9,6 +9,7 @@ use App\Models\OrdenPago;
 use App\Services\Pagos\AuditoriaPagos;
 use App\Services\Pagos\CheckoutException;
 use App\Services\Pagos\CheckoutService;
+use App\Services\Pagos\ComercioPresenter;
 use App\Services\Pagos\OrdenPagoPresenter;
 use App\Services\Pagos\ProcesadorPagos;
 use Carbon\Carbon;
@@ -78,7 +79,7 @@ class CheckoutApiController extends Controller
                 'errors' => $e->errores ?: null,
             ], function ($valor) {
                 return $valor !== null;
-            }), $e->httpStatus);
+            }) + $e->extra, $e->httpStatus);
         } catch (\Throwable $e) {
             return $this->errorInterno($e, 'crear orden');
         }
@@ -119,6 +120,24 @@ class CheckoutApiController extends Controller
             ]);
         } catch (\Throwable $e) {
             return $this->errorInterno($e, 'consultar orden');
+        }
+    }
+
+    /**
+     * GET /api/comercio
+     * Datos públicos del comercio (razón social, NIT, dirección, teléfono y
+     * correo) para los textos legales, la página de resultado y los avisos
+     * de pago pendiente. Salen de Panel → Empresa.
+     */
+    public function comercio(): JsonResponse
+    {
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => ComercioPresenter::paraLanding(),
+            ]);
+        } catch (\Throwable $e) {
+            return $this->errorInterno($e, 'consultar los datos del comercio');
         }
     }
 

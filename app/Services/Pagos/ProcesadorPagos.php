@@ -119,6 +119,11 @@ class ProcesadorPagos
                 ->orderByDesc('id')
                 ->first();
 
+            // La sesión consultada debe ser la de esta orden: misma referencia.
+            if ($sesion && ! $this->transacciones->referenciaCoincide($sesion, $respuesta, 'orden', (int) $orden->id)) {
+                return $orden;
+            }
+
             if ($sesion) {
                 $this->transacciones->aplicarRespuesta($sesion, $respuesta);
             }
@@ -259,7 +264,20 @@ class ProcesadorPagos
             return $this->rechazar($orden, 'El medio de pago inscrito ya no está disponible.');
         }
 
-        $referencia = $orden->referencia.'-C1';
+        // Si el cobro ya se envió se conserva SU referencia (reenviar con
+        // otra sería un cargo nuevo). Si no, la de la orden + "C1", sin
+        // separadores: la pasarela exige una referencia alfanumérica.
+        $previa = TransaccionPago::where('orden_id', $orden->id)
+            ->where('operacion', TransaccionPago::OP_COLLECT)
+            ->orderBy('id')
+            ->first();
+
+        $referencia = $previa ? $previa->referencia : preg_replace('/[^A-Za-z0-9]/', '', (string) $orden->referencia).'C1';
+
+        // Mismo indicador MIT/CIT en el envío y en cualquier reenvío.
+        $iniciador = $previa && isset($previa->request_data['initiatorIndicator'])
+            ? $previa->request_data['initiatorIndicator']
+            : $this->pasarela->indicador('primer_cobro');
 
         $transaccion = $this->transacciones->abrir($referencia, [
             'operacion' => TransaccionPago::OP_COLLECT,
@@ -268,8 +286,19 @@ class ProcesadorPagos
             'token_id' => $token->id,
             'monto' => $orden->monto_plan,
             'ip_address' => $orden->ip,
-            'request_data' => ['reference' => $referencia, 'total' => $orden->monto_plan, 'concepto' => 'mensualidad 1'],
+            'request_data' => array_filter([
+                'reference' => $referencia, 'total' => $orden->monto_plan, 'concepto' => 'mensualidad 1',
+                'initiatorIndicator' => $iniciador,
+            ], function ($valor) {
+                return $valor !== null;
+            }),
         ]);
+
+        // La pasarela devolvió antes una referencia distinta: no se reenvía
+        // ni se consulta más hasta la revisión manual (ya se avisó).
+        if ($transaccion->razon === RegistroTransacciones::RAZON_REFERENCIA) {
+            return $orden;
+        }
 
         try {
             if ($transaccion->estado === TransaccionPago::ESTADO_PENDIENTE && $transaccion->request_id) {
@@ -285,11 +314,18 @@ class ProcesadorPagos
                     'pagador' => Pagador::desdeOrden($orden),
                     'ip' => $orden->ip,
                     'user_agent' => $orden->user_agent,
+                    'iniciador' => $iniciador,
                 ]);
             }
         } catch (PlacetoPayException $e) {
             // Resultado desconocido: se reintenta con la misma referencia.
             $this->transacciones->marcarSinRespuesta($transaccion, $e->getMessage());
+            $orden->forceFill(['ultima_consulta_at' => Carbon::now()])->save();
+
+            return $orden;
+        }
+
+        if ($respuesta && ! $this->transacciones->referenciaCoincide($transaccion, $respuesta, 'orden', (int) $orden->id)) {
             $orden->forceFill(['ultima_consulta_at' => Carbon::now()])->save();
 
             return $orden;
@@ -363,6 +399,10 @@ class ProcesadorPagos
     private function rechazar(OrdenPago $orden, string $mensaje): OrdenPago
     {
         $anterior = $orden->estado;
+        // "procesando" = el cliente ya salió de la pasarela con el pago en
+        // validación (típico de PSE) y se le prometió un aviso por correo.
+        // El correo se toma ahora: al rechazar se borran los datos del cliente.
+        $avisar = $anterior === OrdenPago::ESTADO_PROCESANDO ? $this->destinatario($orden) : null;
         $expirada = $orden->expira_en && $orden->expira_en->isPast() && ! $orden->token_id
             && ! TransaccionPago::where('orden_id', $orden->id)->whereNotNull('internal_reference')->exists();
 
@@ -375,7 +415,28 @@ class ProcesadorPagos
 
         AuditoriaPagos::registrar('orden', $orden->id, $orden->estado, $anterior, $orden->estado, ['mensaje' => $mensaje]);
 
+        if ($avisar) {
+            $this->notificador->avisarCorreo($avisar['correo'], $avisar['nombre'], 'Tu pago VitalFut no fue aprobado', ($avisar['nombre'] ?: 'Hola')
+                .', tu pago con referencia '.$orden->referencia.' por '.NotificadorPagos::pesos($orden->monto_total).' '.$orden->moneda
+                .' NO fue aprobado. '.rtrim($mensaje, '.').'. Si tu banco hizo algún descuento, lo reintegra de forma automática. '
+                .'Puedes intentarlo de nuevo en '.config('pagos.front_url').'/planes.', $orden->documento);
+        }
+
         return $orden;
+    }
+
+    /** Nombre y correo de quien compra: la persona si ya existe, o los datos de la orden. */
+    private function destinatario(OrdenPago $orden): ?array
+    {
+        $persona = $orden->persona_id ? $orden->persona : null;
+        $datos = (array) $orden->datos_cliente;
+        $correo = $persona ? $persona->correo : ($datos['correo'] ?? null);
+
+        if (! is_string($correo) || ! filter_var($correo, FILTER_VALIDATE_EMAIL)) {
+            return null;
+        }
+
+        return ['correo' => $correo, 'nombre' => trim((string) ($persona ? $persona->nombres : ($datos['nombres'] ?? '')))];
     }
 
     /** La pasarela aún no da un estado final. */

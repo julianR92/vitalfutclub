@@ -33,6 +33,9 @@ class Kernel extends HttpKernel
             \App\Http\Middleware\EncryptCookies::class,
             \Illuminate\Cookie\Middleware\AddQueuedCookiesToResponse::class,
             \Illuminate\Session\Middleware\StartSession::class,
+            // El panel solo con sesión: ni tokens de la API ni el usuario de servicio de la
+            // landing. Va antes de resolver modelos de la ruta para responder 403 siempre.
+            \App\Http\Middleware\SoloSesionEnPanel::class,
             \Laravel\Jetstream\Http\Middleware\AuthenticateSession::class,
             \Illuminate\View\Middleware\ShareErrorsFromSession::class,
             \App\Http\Middleware\VerifyCsrfToken::class,

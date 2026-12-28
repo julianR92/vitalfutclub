@@ -164,6 +164,48 @@ class RespuestaPasarela
         ];
     }
 
+    /**
+     * Código y texto del resultado tal como los envía la pasarela, sin
+     * traducir: los del pago si existe; si no, los generales. Con ellos se
+     * decide si un rechazo admite reintento (CodigosRechazo::esNoRecuperable).
+     *
+     * @return array ['razon' => ?string, 'mensaje' => ?string]
+     */
+    public function motivoCrudo(): array
+    {
+        $pago = $this->resumenPago();
+
+        return [
+            'razon' => $pago['razon'] ?: $this->razon(),
+            'mensaje' => $pago['mensaje'] ?: $this->mensaje(),
+        ];
+    }
+
+    /**
+     * Referencia que la pasarela asocia al resultado: la del pago; si aún no
+     * hay pago, la de la sesión (request.payment / request.subscription).
+     * null si la respuesta no trae ninguna.
+     */
+    public function referenciaPago(): ?string
+    {
+        $pago = $this->pagoPrincipal() ?: [];
+        $candidatas = [
+            $pago['reference'] ?? null,
+            $this->datos['request']['payment']['reference'] ?? null,
+            $this->datos['request']['subscription']['reference'] ?? null,
+        ];
+
+        foreach ($candidatas as $referencia) {
+            $referencia = $this->texto($referencia);
+
+            if ($referencia !== null && trim($referencia) !== '') {
+                return trim($referencia);
+            }
+        }
+
+        return null;
+    }
+
     /** Estado de la tokenización (subscription.status.status). */
     public function estadoSuscripcion(): ?string
     {

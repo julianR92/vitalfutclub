@@ -15,8 +15,18 @@ trait SimulaPlacetoPay
     /** Estado que devolverá la consulta de la sesión de pago / tokenización. */
     protected $p2pEstadoSesion = 'PENDING';
 
-    /** Resultados de los próximos cobros con token (por defecto APPROVED). */
+    /**
+     * Resultados de los próximos cobros con token (por defecto APPROVED).
+     * Un rechazo puede llevar su propio código y texto: 'REJECTED:54' o
+     * 'REJECTED:XX:Tarjeta robada'. Sin código usa $p2pCodigoRechazo.
+     */
     protected $p2pColaCobros = [];
+
+    /** Razón de la sesión rechazada. '?C' = el pagador la canceló (sin pago). null = 'PC'. */
+    protected $p2pRazonSesion = null;
+
+    /** true = la sesión de pago PENDING ya trae una transacción en validación (PSE). */
+    protected $p2pPagoEnValidacion = false;
 
     /** true = el cobro con token no recibe respuesta (error 502). */
     protected $p2pCobroSinRespuesta = false;
@@ -29,6 +39,15 @@ trait SimulaPlacetoPay
 
     protected $p2pInvalidaciones = 0;
 
+    /** true = la pasarela no responde al invalidar un token (error 502). */
+    protected $p2pInvalidacionSinRespuesta = false;
+
+    /** Cuerpos recibidos, en orden: [['ruta' => '/api/collect', 'datos' => [...]]] */
+    protected $p2pPeticiones = [];
+
+    /** Si no es null, la pasarela devuelve esta referencia en vez de la recibida. */
+    protected $p2pReferenciaDevuelta = null;
+
     protected $p2pReversos = 0;
 
     protected $p2pSesiones = [];
@@ -40,6 +59,7 @@ trait SimulaPlacetoPay
         Http::fake(function (Request $peticion) {
             $url = $peticion->url();
             $datos = $peticion->data();
+            $this->p2pPeticiones[] = ['ruta' => (string) parse_url($url, PHP_URL_PATH), 'datos' => $datos];
 
             if (Str::endsWith($url, '/api/session')) {
                 $id = ++$this->p2pSiguienteId;
@@ -75,12 +95,17 @@ trait SimulaPlacetoPay
                     }
                 }
 
-                $estado = array_shift($this->p2pColaCobros) ?: 'APPROVED';
+                // 'REJECTED', 'REJECTED:54' o 'REJECTED:XX:Tarjeta robada'.
+                $partes = explode(':', array_shift($this->p2pColaCobros) ?: 'APPROVED', 3);
+                $estado = $partes[0];
+                $codigo = $partes[1] ?? $this->p2pCodigoRechazo;
+                // El sandbox real suele devolver solo el código, sin texto.
+                $texto = $partes[2] ?? $codigo;
                 $id = ++$this->p2pSiguienteId;
                 $respuesta = [
                     'requestId' => $id,
-                    'status' => $this->p2pStatus($estado, $estado === 'APPROVED' ? '00' : $this->p2pCodigoRechazo, $estado === 'REJECTED' ? $this->p2pCodigoRechazo : 'ok'),
-                    'payment' => $estado === 'PENDING' ? [] : [$this->p2pPago($estado, $referencia, $total, $id)],
+                    'status' => $this->p2pStatus($estado, $estado === 'APPROVED' ? '00' : $codigo, $estado === 'REJECTED' ? $texto : 'ok'),
+                    'payment' => $estado === 'PENDING' ? [] : [$this->p2pPago($estado, $this->p2pReferenciaDevuelta ?: $referencia, $total, $id, $codigo, $texto)],
                     'subscription' => null,
                 ];
 
@@ -91,6 +116,10 @@ trait SimulaPlacetoPay
             }
 
             if (Str::endsWith($url, '/api/instrument/invalidate')) {
+                if ($this->p2pInvalidacionSinRespuesta) {
+                    return Http::response('<html>Bad gateway</html>', 502);
+                }
+
                 $this->p2pInvalidaciones++;
 
                 return Http::response(['status' => $this->p2pStatus('APPROVED', '00')]);
@@ -124,14 +153,25 @@ trait SimulaPlacetoPay
         $estado = $this->p2pEstadoSesion;
         $respuesta = [
             'requestId' => $id,
-            'status' => $this->p2pStatus($estado, $estado === 'APPROVED' ? '00' : 'PC', $estado === 'REJECTED' ? 'Cancelada por el usuario' : 'ok'),
-            'request' => ['payment' => ['reference' => $sesion['referencia']]],
+            'status' => $this->p2pStatus(
+                $estado,
+                $estado === 'APPROVED' ? '00' : ($estado === 'REJECTED' && $this->p2pRazonSesion ? $this->p2pRazonSesion : 'PC'),
+                $estado === 'REJECTED' ? 'La petición ha sido cancelada por el usuario' : 'ok'
+            ),
+            'request' => [$sesion['tipo'] === 'token' ? 'subscription' : 'payment' => ['reference' => $this->p2pReferenciaDevuelta ?: $sesion['referencia']]],
             'payment' => null,
             'subscription' => null,
         ];
 
-        if ($sesion['tipo'] === 'pago' && in_array($estado, ['APPROVED', 'REJECTED'], true)) {
-            $respuesta['payment'] = [$this->p2pPago($estado, $sesion['referencia'], $sesion['total'], $id)];
+        if ($sesion['tipo'] === 'pago' && $estado === 'PENDING' && $this->p2pPagoEnValidacion) {
+            $respuesta['payment'] = [$this->p2pPago('PENDING', $sesion['referencia'], $sesion['total'], $id, 'PT', 'Pendiente de validación')];
+        }
+
+        // Una sesión cancelada por el pagador no llega a tener transacción.
+        $cancelada = $estado === 'REJECTED' && $this->p2pRazonSesion === '?C';
+
+        if ($sesion['tipo'] === 'pago' && in_array($estado, ['APPROVED', 'REJECTED'], true) && ! $cancelada) {
+            $respuesta['payment'] = [$this->p2pPago($estado, $this->p2pReferenciaDevuelta ?: $sesion['referencia'], $sesion['total'], $id)];
         }
 
         if ($sesion['tipo'] === 'token' && $estado === 'APPROVED') {
@@ -158,10 +198,12 @@ trait SimulaPlacetoPay
         return ['status' => $estado, 'reason' => $razon, 'message' => $mensaje, 'date' => '2026-12-09T10:00:00-05:00'];
     }
 
-    protected function p2pPago(string $estado, string $referencia, $total, int $interno): array
+    protected function p2pPago(string $estado, string $referencia, $total, int $interno, ?string $codigo = null, ?string $texto = null): array
     {
+        $codigo = $codigo ?: $this->p2pCodigoRechazo;
+
         return [
-            'status' => $this->p2pStatus($estado, $estado === 'APPROVED' ? '00' : $this->p2pCodigoRechazo, $estado === 'APPROVED' ? 'Aprobada' : $this->p2pCodigoRechazo),
+            'status' => $this->p2pStatus($estado, $estado === 'APPROVED' ? '00' : $codigo, $estado === 'APPROVED' ? 'Aprobada' : ($texto ?: $codigo)),
             'internalReference' => $interno,
             'reference' => $referencia,
             'paymentMethod' => 'visa',
@@ -173,6 +215,16 @@ trait SimulaPlacetoPay
             'refunded' => false,
             'processorFields' => [['keyword' => 'lastDigits', 'value' => '1111', 'displayOn' => 'none']],
         ];
+    }
+
+    /** Cuerpos recibidos en una ruta de la pasarela (p. ej. '/api/collect'). */
+    protected function p2pCuerpos(string $ruta): array
+    {
+        return array_values(array_map(function ($peticion) {
+            return $peticion['datos'];
+        }, array_filter($this->p2pPeticiones, function ($peticion) use ($ruta) {
+            return $peticion['ruta'] === $ruta;
+        })));
     }
 
     /** Cuerpo de webhook firmado como lo haría la pasarela. */

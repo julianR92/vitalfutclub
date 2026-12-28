@@ -22,7 +22,11 @@ class ElegibilidadService
      * Motivo por el que NO se puede vender un plan a este documento, o null
      * si se puede.
      *
-     * @return array|null ['codigo' => string, 'mensaje' => string]
+     * Con un pago en curso el bloqueo trae además `pago_pendiente`
+     * {referencia, monto, moneda, fecha} para identificarle la transacción al
+     * cliente (guía de certificación de la pasarela).
+     *
+     * @return array|null ['codigo' => string, 'mensaje' => string, 'pago_pendiente' => ?array]
      */
     public function bloqueoPorDocumento(string $documento, ?int $ignorarOrdenId = null): ?array
     {
@@ -48,12 +52,24 @@ class ElegibilidadService
                     ->orWhereNull('expira_en')
                     ->orWhere('expira_en', '>', Carbon::now());
             })
-            ->exists();
+            ->orderByDesc('id')
+            ->first();
 
         if ($ordenAbierta) {
+            // Referencia y valor de la orden: no son datos personales.
+            $pago = [
+                'referencia' => $ordenAbierta->referencia,
+                'monto' => (int) $ordenAbierta->monto_total,
+                'moneda' => $ordenAbierta->moneda ?: config('placetopay.moneda', 'COP'),
+                'fecha' => optional($ordenAbierta->created_at)->toIso8601String(),
+            ];
+
             return [
                 'codigo' => self::PAGO_PENDIENTE,
-                'mensaje' => 'Ya hay un pago en proceso para este documento. Espera unos minutos a que termine antes de intentar de nuevo.',
+                'mensaje' => $ordenAbierta->referencia
+                    ? ComercioPresenter::mensajePagoPendiente($pago)
+                    : 'Ya hay un pago en proceso para este documento. Espera unos minutos a que termine antes de intentar de nuevo.',
+                'pago_pendiente' => $ordenAbierta->referencia ? $pago : null,
             ];
         }
 

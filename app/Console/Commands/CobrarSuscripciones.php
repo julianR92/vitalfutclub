@@ -14,8 +14,8 @@ use Illuminate\Support\Facades\Log;
  * Débito automático: cobra con la tarjeta tokenizada todo lo que vence hoy
  * (mensualidades, seguros, multas) y los reintentos programados.
  *
- * Un cobro que agotó sus reintentos ("fallido") ya no se toca aquí: queda
- * pendiente para gestionarlo desde el panel.
+ * Máximo 3 intentos por cobro. Al agotarlos, o ante un rechazo que no admite
+ * reintento, el cobro queda "fallido" y la tarjeta se invalida en la pasarela.
  *
  * Debe correr ANTES de control:diario (que expira planes por fecha).
  */

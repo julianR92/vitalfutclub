@@ -59,6 +59,13 @@ class FortifyServiceProvider extends ServiceProvider
                 ]);
             }
             if ($user && Hash::check($request->password, $user->password)) {
+                // El usuario de servicio de la landing (contraseña pública) no entra al panel.
+                if ($user->esServicio()) {
+                    throw ValidationException::withMessages([
+                        Fortify::username() => 'Este usuario no tiene acceso al panel.',
+                    ]);
+                }
+
                 return $user;
             }
         });

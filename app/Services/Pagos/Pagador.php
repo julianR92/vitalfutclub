@@ -13,8 +13,10 @@ class Pagador
         return [
             'documento' => $persona->documento,
             'tipo_documento' => self::tipoDocumento($persona->tipo_doc),
-            'nombres' => $persona->nombres,
-            'apellidos' => $persona->apellidos,
+            // Personas creadas antes de la validación actual pueden traer
+            // puntos, guiones o números: la pasarela solo admite letras.
+            'nombres' => self::soloLetras($persona->nombres),
+            'apellidos' => self::soloLetras($persona->apellidos),
             'correo' => $persona->correo,
             'telefono' => $persona->telefono,
         ];
@@ -32,11 +34,20 @@ class Pagador
         return [
             'documento' => $orden->documento,
             'tipo_documento' => self::tipoDocumento($orden->tipo_doc),
-            'nombres' => $datos['nombres'] ?? null,
-            'apellidos' => $datos['apellidos'] ?? null,
+            'nombres' => self::soloLetras($datos['nombres'] ?? null),
+            'apellidos' => self::soloLetras($datos['apellidos'] ?? null),
             'correo' => $datos['correo'] ?? null,
             'telefono' => $datos['telefono'] ?? null,
         ];
+    }
+
+    /** Deja letras (con tildes y ñ) y espacios simples; null si no queda nada. */
+    public static function soloLetras($texto): ?string
+    {
+        $limpio = preg_replace('/[^\pL\s]+/u', ' ', (string) $texto);
+        $limpio = trim((string) preg_replace('/\s+/u', ' ', (string) $limpio));
+
+        return $limpio === '' ? null : $limpio;
     }
 
     /** Etiqueta con la que el panel guarda el tipo de documento. */

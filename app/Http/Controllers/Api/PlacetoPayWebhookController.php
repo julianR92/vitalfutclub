@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\OrdenPago;
+use App\Models\PagoAuditoria;
 use App\Models\SuscripcionCobro;
 use App\Models\TransaccionPago;
 use App\Models\WebhookPasarela;
@@ -22,7 +23,8 @@ use Illuminate\Support\Facades\Log;
  *
  * Notificación asíncrona de PlacetoPay. Es pública, así que:
  *  1. se valida la firma con el secret_key;
- *  2. el cuerpo NO decide nada: solo indica qué sesión consultar;
+ *  2. el cuerpo NO decide nada: solo indica qué sesión consultar, y su
+ *     `reference` debe ser la de la operación guardada para ese requestId;
  *  3. responde rápido con 200 (la pasarela no reintenta); si algo falla
  *     aquí, la sonda (pagos:sonda) lo resuelve después.
  */
@@ -78,7 +80,7 @@ class PlacetoPayWebhookController extends Controller
         }
 
         try {
-            $resultado = $this->procesar($requestId, $procesador, $suscripciones);
+            $resultado = $this->procesar($requestId, $referencia, $procesador, $suscripciones, $transacciones);
         } catch (\Throwable $e) {
             Log::channel('pagos')->error('Error procesando webhook', ['request_id' => $requestId, 'error' => $e->getMessage()]);
             $resultado = 'error: se resolverá con la sonda';
@@ -94,11 +96,15 @@ class PlacetoPayWebhookController extends Controller
     }
 
     /** Busca a qué corresponde el requestId y lo resuelve consultando la pasarela. */
-    private function procesar(int $requestId, ProcesadorPagos $procesador, SuscripcionService $suscripciones): string
+    private function procesar(int $requestId, ?string $referencia, ProcesadorPagos $procesador, SuscripcionService $suscripciones, RegistroTransacciones $transacciones): string
     {
         $orden = OrdenPago::where('request_id', $requestId)->first();
 
         if ($orden) {
+            if (! $this->referenciaCoincide($referencia, (string) $orden->referencia, 'orden', (int) $orden->id, $requestId, $transacciones)) {
+                return 'referencia no coincide: no se procesa (orden '.$orden->id.')';
+            }
+
             $orden = $procesador->resolverOrden($orden);
 
             return 'orden '.$orden->id.' => '.$orden->estado;
@@ -110,17 +116,47 @@ class PlacetoPayWebhookController extends Controller
             ->first();
 
         if ($transaccion && $transaccion->orden_id && ($orden = OrdenPago::find($transaccion->orden_id))) {
+            if (! $this->referenciaCoincide($referencia, (string) $transaccion->referencia, 'orden', (int) $orden->id, $requestId, $transacciones)) {
+                return 'referencia no coincide: no se procesa (orden '.$orden->id.')';
+            }
+
             $orden = $procesador->resolverOrden($orden);
 
             return 'orden '.$orden->id.' (primer cobro) => '.$orden->estado;
         }
 
         if ($transaccion && $transaccion->suscripcion_cobro_id && ($cobro = SuscripcionCobro::find($transaccion->suscripcion_cobro_id))) {
+            if (! $this->referenciaCoincide($referencia, (string) $transaccion->referencia, 'cobro', (int) $cobro->id, $requestId, $transacciones)) {
+                return 'referencia no coincide: no se procesa (cobro '.$cobro->id.')';
+            }
+
             $cobro = $suscripciones->resolverCobroEnProceso($cobro);
 
             return 'cobro '.$cobro->id.' => '.$cobro->estado;
         }
 
         return 'sin coincidencia';
+    }
+
+    /**
+     * La notificación debe traer la misma referencia que se guardó para ese
+     * requestId. Si trae otra no se procesa (la sonda consultará la pasarela
+     * por su cuenta), se audita y se avisa a administración una sola vez.
+     * Una notificación sin referencia no se puede comparar y se acepta.
+     */
+    private function referenciaCoincide(?string $recibida, string $esperada, string $entidad, int $entidadId, int $requestId, RegistroTransacciones $transacciones): bool
+    {
+        if ($recibida === null || trim($recibida) === '' || trim($recibida) === $esperada) {
+            return true;
+        }
+
+        $yaReportada = PagoAuditoria::where('entidad_tipo', $entidad)->where('entidad_id', $entidadId)
+            ->where('evento', 'referencia_no_coincide')->exists();
+
+        if (! $yaReportada) {
+            $transacciones->reportarReferenciaDistinta($entidad, $entidadId, $esperada, $recibida, $requestId, 'notificación (webhook) de la pasarela');
+        }
+
+        return false;
     }
 }

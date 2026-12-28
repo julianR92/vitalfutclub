@@ -44,6 +44,30 @@ class NotificadorPagos
         }
     }
 
+    /**
+     * Aviso a un correo que todavía no es una persona del sistema (quien
+     * inició una compra en la web y aún no es cliente). Sin copia a
+     * administración: el estado de la orden ya se ve en el panel.
+     */
+    public function avisarCorreo(string $correo, ?string $nombre, string $asunto, string $mensaje, ?string $documento = null): void
+    {
+        try {
+            Mail::to($correo)->queue(new Notificaciones([
+                'nombres' => $nombre ?: 'Cliente',
+                'documento' => $documento,
+                'Subject' => $asunto,
+                'adjunto' => 'NO',
+                'numero_factura' => null,
+                'mensaje' => $mensaje,
+            ]));
+        } catch (\Throwable $e) {
+            Log::channel('pagos')->error('No se pudo enviar el aviso de pago', [
+                'asunto' => $asunto,
+                'error' => $e->getMessage(),
+            ]);
+        }
+    }
+
     /** Aviso solo para administración (incidencias que requieren revisión). */
     public function avisarAdmin(string $asunto, string $mensaje): void
     {

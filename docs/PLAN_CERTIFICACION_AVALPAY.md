@@ -1,6 +1,6 @@
 # Plan: certificación Avalpay/PlacetoPay — tokenización, rechazos y brechas de front y back
 
-**Estado:** plan aprobado el 23-12-2026. **Nada de esto está implementado todavía.**
+**Estado:** plan aprobado el 23-12-2026. **Backend implementado el 24-12-2026** (B1–B12, con sus tests; `php artisan test` en verde). Falta lo que no es código de este repositorio: aplicar B12 en producción, la landing (sección 4), la evidencia en sandbox y los pendientes de la sección 7. Lo que cambió respecto al plan aprobado está en la sección 8.
 **Fuentes:** correo de Avalpay del 23-12-2026 ("Proceso de implementación pasarela AVALPAY", analista de implementación) y "Guía de certificación WC" v1.1 (febrero 2025).
 **Plan de la landing:** `C:\projects\vitalfut-landing\PLAN_CERTIFICACION_AVALPAY.md`.
 
@@ -56,7 +56,7 @@ Sin cambios de esquema: `suscripciones.motivo_baja` es `varchar(30)` y no se nec
 
 - Nuevo `esNoRecuperable(?string $razon, ?string $mensajeCrudo = null): bool`:
   - primero por **código**: lista en `config('pagos.rechazos_no_recuperables')` (env `PAGOS_RECHAZOS_NO_RECUPERABLES`, editable sin desplegar);
-  - respaldo por **texto** de la pasarela (la guía pide basarse en el motivo recibido): patrones `robada`, `perdida`, `vencida`, `bloqueada`, `cancelada`, `inválida`, `retención|retener|capturar`, `uso restringido`.
+  - respaldo por **texto** de la pasarela (la guía pide basarse en el motivo recibido): patrones `robada`, `perdida`, `vencida`, `bloqueada`, `cancelada`, `inválida` cuando el texto habla de la tarjeta, y `retención|retener|capturar`, `uso restringido` siempre (sección 8, punto 6).
 - Lista inicial de códigos: `04, 07, 14, 15, 33, 34, 36, 41, 43, 54, 59, 62, 78`. `51` (fondos insuficientes) y los demás son recuperables.
   - **Es una aproximación por el significado ISO 8583 de cada código.** La tabla oficial de PlacetoPay no está accesible públicamente; hay que confirmarla con Avalpay (sección 7) antes de certificar.
 - `SuscripcionService::aplicarResultado` calcula la clasificación con el mensaje crudo de `RespuestaPasarela`, antes de que `RegistroTransacciones::aplicarRespuesta` lo traduzca, y la pasa a `cobroRechazado`.
@@ -115,13 +115,13 @@ Panel — `SuscripcionController::reintentarCobro`, `resources/views/suscripcion
 
 | Operación | Hoy | Nuevo |
 |---|---|---|
-| Orden / sesión | `VFO123-A7K2` | `VFO123A7K2` |
-| Primer collect | `VFO123-A7K2-C1` | `VFO123A7K2C1` |
+| Orden / sesión | `VFO123-A7K2` | `VFO123AKHZ` (sufijo de 4 letras, ver sección 8) |
+| Primer collect | `VFO123-A7K2-C1` | `VFO123AKHZC1` |
 | Collect mensual, seguro o multa | `VFS45-M3-I2-3F9A` | `VFS45M3I23F9A` |
 
 - `PlacetoPayClient` valida el patrón antes de enviar.
 - Validar la referencia devuelta: `RespuestaPasarela` expone `referenciaPago()`. Si no coincide con `transaccion->referencia` no se aplica el resultado: el cobro queda `en_proceso`, se audita `referencia_no_coincide` y se avisa a administración. Lo mismo en `PlacetoPayWebhookController` con el `reference` del cuerpo.
-- **Desplegar sin órdenes abiertas**: el primer cobro recalcula su referencia a partir de la orden, y un cambio de formato con una orden a medias abriría una transacción nueva.
+- Órdenes abiertas al desplegar: el primer cobro conserva la referencia de su transacción si ya se envió y normaliza la de una orden con el formato anterior (sección 8, punto 5).
 
 ### B5. Pago pendiente con referencia, valor y contacto
 
@@ -229,8 +229,8 @@ Después de aplicarlo en producción:
 Endurecimiento con código:
 
 - `User::ROL_SERVICIO`; rechazarlo en el login web (Fortify `authenticateUsing`) y en el grupo del dashboard.
-- `AuthController::login`: token con `abilities` limitadas a la landing y borrar los tokens anteriores del usuario en cada login; definir `sanctum.expiration`.
-- Rutas web del panel: `auth:web` o sesión obligatoria, para que un token de API nunca sirva en el panel.
+- `AuthController::login`: token con `abilities` limitadas a la landing, borrar los tokens **vencidos** del usuario en cada login (no los vigentes: ver sección 8) y definir `sanctum.expiration`.
+- Rutas web del panel: sesión obligatoria (`SoloSesionEnPanel`), para que un token de API nunca sirva en el panel.
 - Test: el usuario de servicio recibe 403 en `/personas`, `/suscripciones` y `/users`, con sesión y con token.
 
 ## 4. Landing (resumen)
@@ -306,9 +306,54 @@ Commits por fase con el formato del repo (`fix(...)` / `feat(...)`).
 
 1. Código `reason` de cada uno de los 9 motivos no recuperables.
 2. `initiatorIndicator` del primer collect tras tokenizar y de la sesión de pago único; si prefieren `*_RECURRING_VARIABLE_AMOUNT`, dado que el valor mensual cambia con las promociones.
-3. Si la sesión `subscription` muestra PSE y cómo limitarla a tarjetas.
+3. ~~Si la sesión `subscription` muestra PSE y cómo limitarla a tarjetas.~~ **Resuelto el 27-12-2026 en pruebas:** la sesión de suscripción solo ofrece tarjeta de crédito/débito; la de pago único ofrece tarjeta y PSE. No hay que limitar nada.
 4. Qué `ipAddress` esperan en un collect iniciado por el comercio.
 5. Tarjetas de prueba que simulen cada motivo de rechazo en collect (la página pública de tarjetas de prueba solo distingue "rechaza" y "pendiente").
 6. Registro de la URL de notificación y activación de la firma SHA-256.
 7. Informar que el reverso por API solo se usa de forma automática ante incidencias (pago aprobado que no se puede convertir en plan).
 8. Cómo y a qué correo notifican un contracargo, qué plazo hay para responder y qué soportes piden.
+
+## 8. Implementación (24-12-2026) y ajustes al plan
+
+### Qué quedó hecho en este repositorio
+
+| Punto | Estado | Dónde |
+|---|---|---|
+| B1 Clasificación de rechazos | Hecho | `CodigosRechazo::esNoRecuperable`, `config/pagos.php` (`rechazos_no_recuperables`) |
+| B2 Máximo 3 intentos, invalidación y bajas | Hecho | `SuscripcionService` (`cobroRechazado`, `cobroFallido`, `terminarAlFinDelPeriodo`, `finalizarVencidas`, `reintentarInvalidaciones`), panel de suscripciones |
+| B3 Indicador MIT/CIT | Hecho | `PlacetoPayClient` (`INDICADORES`, `indicador()`), `config/placetopay.php` (`indicadores`) |
+| B4 Referencias | Hecho | `CheckoutService::referenciaOrden`, `SuscripcionService::referenciaCobro`, `RegistroTransacciones::referenciaCoincide`, webhook |
+| B5 Pago pendiente y datos del comercio | Hecho | `ElegibilidadService`, `ComercioPresenter`, `GET /api/comercio`, `OrdenPagoPresenter` |
+| B6 Validación de entrada | Hecho | `CrearOrdenRequest`, `ConsultarClienteRequest`, `Pagador::soloLetras` |
+| B7 IP y user agent en collect | Hecho (código) | `SuscripcionService::enviarCobro`. **Falta definir `TRUSTED_PROXIES` en producción** |
+| B8 Expiración 10–30 min | Hecho | `config/placetopay.php` |
+| B9 Rechazo tardío (PSE) | Hecho | `ProcesadorPagos::rechazar`, `NotificadorPagos::avisarCorreo` |
+| B10 Histórico del cliente | Hecho | `Livewire/Persona/Historico`, vistas `pagos` y detalle del débito |
+| B11 Tests y documentación | Hecho | `CertificacionPasarelaTest`, `CicloSuscripcionTest`, `PanelSuscripcionesTest`, `CodigosRechazoTest`, `UsuarioServicioTest`; `CLAUDE.md`, `docs/API_PAGOS.md`, `.env.example` |
+| B12 Usuario de servicio | Hecho el endurecimiento con código. **El `UPDATE` del rol en producción sigue pendiente** (es un cambio de datos, no de código) | `User::ROL_SERVICIO`, `SoloSesionEnPanel`, `AuthController`, `FortifyServiceProvider`, `config/sanctum.php` |
+
+No se subió `PAGOS_VERSION_TEXTOS`: debe cambiar el mismo día en que la landing publique los textos legales aprobados (L6).
+
+### Ajustes respecto al plan aprobado
+
+Al implementar aparecieron casos que el plan no cubría o que, tal como estaban escritos, habrían causado un problema:
+
+1. **B12, tokens del login.** El plan decía "borrar los tokens anteriores del usuario en cada login". Todos los visitantes de la landing comparten el usuario de servicio: cada visita nueva habría dejado sin token a las que estaban comprando. Se borran solo los tokens **vencidos**; los vigentes vencen solos a las 12 horas (`SANCTUM_EXPIRATION`), y la landing ya pide otro ante un 401.
+2. **B12, panel solo con sesión.** En lugar de cambiar las rutas a `auth:web` (que habría obligado a tocar todas las rutas y los tests del panel), el middleware `SoloSesionEnPanel` del grupo `web` rechaza cualquier petición con `Authorization: Bearer` y cualquier sesión del rol `servicio`. Además el login de la API ya no usa `Auth::attempt`: abría una sesión del panel cuando la petición llegaba desde un dominio "stateful".
+3. **B4, formato de la orden.** El sufijo de la orden es de 4 **letras** (`VFO123AKHZ`), no de letras y números (`VFO123A7K2`): sin guion, un sufijo con dígitos permitía que el primer cobro de una orden (`…C1`) coincidiera con la referencia de otra, y la referencia es la llave con que se recupera la transacción.
+4. **B4, referencia distinta.** Además de no aplicar el resultado, la operación **deja de reenviarse**: la pasarela solo evita el cargo doble durante 24 horas, y un cobro detenido que la sonda reenviara indefinidamente podría terminar cobrándose dos veces. Queda para revisión manual (se avisa una sola vez). También se valida la referencia de las sesiones, no solo la de los cobros con token.
+5. **B4, órdenes abiertas al desplegar.** Ya no hace falta desplegar sin órdenes abiertas: el primer cobro reutiliza la referencia de su transacción si ya se envió y, si la orden tiene el formato anterior, le quita el guion.
+6. **B1, texto de la pasarela.** Las palabras ambiguas ("inválida", "cancelada", "vencida", "bloqueada") solo cuentan si el texto habla de la **tarjeta**: "Transacción inválida" o "Transacción cancelada" son rechazos corrientes y, con el patrón literal del plan, habrían invalidado tarjetas sanas. "Retención", "retener", "capturar" y "uso restringido" cuentan siempre.
+7. **B1, mensaje al cliente.** Un texto de la pasarela que revela robo, pérdida, fraude o retención ya no llega al cliente aunque el código sea desconocido (antes solo se ocultaba por código).
+8. **B2, tope de intentos.** `PAGOS_REINTENTOS_MAX` no puede pasar de 3 aunque se cambie en el `.env`.
+9. **B2, cobro en proceso.** Un débito sin más cobros no se cierra mientras tenga un cobro enviado y sin respuesta (si resulta aprobado, abre un periodo nuevo). Y una multa rechazada de forma definitiva sobre un débito que ya terminó solo invalida la tarjeta.
+10. **B3, valor mal configurado.** El indicador se valida **antes** de crear la orden o de contar el intento: un valor que la pasarela no admite no deja una orden a medias ni consume uno de los 3 intentos.
+11. **B6, documento sin tipo.** Cuando el cliente ya existe la landing no envía `tipo_doc`; ahí se acepta cualquier documento de 4 a 16 dígitos (la unión de los cuatro formatos).
+12. **B9.** El aviso de rechazo tardío aplica a cualquier orden que estaba `procesando`, también a la de un débito cuyo primer cobro quedó en validación.
+
+### Qué falta, en orden
+
+1. **Producción, hoy:** ejecutar el SQL de B12 (rol `servicio` y borrado de tokens) y cambiar la contraseña del usuario de servicio. Sin el `UPDATE`, el endurecimiento del código no impide que ese usuario entre al panel con su sesión de administrador.
+2. **Avalpay:** confirmar los códigos no recuperables y los indicadores (preguntas 1 y 2 de la sección 7). Los dos se ajustan por `.env`, sin desplegar.
+3. **Despliegue:** `php artisan config:clear`, definir `TRUSTED_PROXIES` y las variables nuevas de `.env.example`. No hay cambios de esquema. La primera corrida de `suscripciones:cobrar` da de baja los débitos que hayan quedado `en_mora` con la mensualidad `fallido` (hoy solo existen en local o sandbox).
+4. **Landing** (sección 4) y, después, la evidencia en sandbox de la sección 6.

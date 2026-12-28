@@ -7,6 +7,8 @@
 -- Actualizado el 09-12-2026: pasarela de pagos PlacetoPay (débito automático,
 --   pagos en línea, seguro y auditoría). Para llevar una base ya existente a
 --   este esquema usar vitalfut_ajustes_pasarela_pagos.sql.
+-- Actualizado el 21-12-2026: descuento y pago en sede en suscripcion_cobros.
+--   Sobre una base que ya tiene la pasarela usar vitalfut_ajustes_cobros_debito.sql.
 -- Versión del servidor: 8.0.30
 -- Versión de PHP: 7.4.19
 
@@ -1191,6 +1193,10 @@ CREATE TABLE `suscripcion_cobros` (
   `periodo_desde` date DEFAULT NULL,
   `periodo_hasta` date DEFAULT NULL,
   `monto` int unsigned NOT NULL,
+  `monto_original` int unsigned DEFAULT NULL COMMENT 'Valor antes del descuento aplicado desde el panel. NULL = sin descuento',
+  `descuento_motivo` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `descuento_por` bigint unsigned DEFAULT NULL,
+  `descuento_at` datetime DEFAULT NULL,
   `fecha_programada` date NOT NULL,
   `estado` enum('programado','en_proceso','aprobado','fallido','cancelado') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'programado',
   `intentos` tinyint unsigned NOT NULL DEFAULT '0',
@@ -1199,6 +1205,10 @@ CREATE TABLE `suscripcion_cobros` (
   `per_plan_id` bigint unsigned DEFAULT NULL,
   `transaccion_id` bigint unsigned DEFAULT NULL COMMENT 'Transacción aprobada',
   `aprobado_at` datetime DEFAULT NULL,
+  `medio_pago` varchar(20) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'Cómo se pagó: tarjeta (pasarela), efectivo, transferencia, datafono, otro. NULL = sin pagar',
+  `pago_referencia` varchar(60) COLLATE utf8mb4_unicode_ci DEFAULT NULL COMMENT 'Número de recibo o comprobante del pago recibido en sede',
+  `pago_observacion` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `pago_registrado_por` bigint unsigned DEFAULT NULL,
   `mensaje` varchar(255) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `created_at` timestamp NULL DEFAULT NULL,
   `updated_at` timestamp NULL DEFAULT NULL,
@@ -1208,6 +1218,10 @@ CREATE TABLE `suscripcion_cobros` (
   KEY `suscripcion_cobros_fecha_programada_index` (`fecha_programada`),
   KEY `suscripcion_cobros_estado_index` (`estado`),
   KEY `suscripcion_cobros_proximo_intento_index` (`proximo_intento`),
+  KEY `suscripcion_cobros_descuento_por_foreign` (`descuento_por`),
+  KEY `suscripcion_cobros_pago_registrado_por_foreign` (`pago_registrado_por`),
+  CONSTRAINT `suscripcion_cobros_descuento_por_foreign` FOREIGN KEY (`descuento_por`) REFERENCES `users` (`id`),
+  CONSTRAINT `suscripcion_cobros_pago_registrado_por_foreign` FOREIGN KEY (`pago_registrado_por`) REFERENCES `users` (`id`),
   CONSTRAINT `suscripcion_cobros_per_plan_id_foreign` FOREIGN KEY (`per_plan_id`) REFERENCES `per_planes` (`id`),
   CONSTRAINT `suscripcion_cobros_suscripcion_id_foreign` FOREIGN KEY (`suscripcion_id`) REFERENCES `suscripciones` (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -1304,6 +1318,7 @@ FROM (
   UNION ALL SELECT '2026_12_09_000003_create_bitacoras_de_pagos' AS migration
   UNION ALL SELECT '2026_12_09_000004_adapt_transacciones_y_per_planes_para_pasarela' AS migration
   UNION ALL SELECT '2026_12_09_000005_add_condiciones_to_ordenes_pago' AS migration
+  UNION ALL SELECT '2026_12_21_000001_add_descuento_y_pago_manual_to_suscripcion_cobros' AS migration
 ) m
 WHERE NOT EXISTS (SELECT 1 FROM (SELECT `migration` FROM `migrations`) x WHERE x.migration = m.migration);
 COMMIT;

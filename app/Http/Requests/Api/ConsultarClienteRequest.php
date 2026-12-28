@@ -7,7 +7,8 @@ class ConsultarClienteRequest extends ApiFormRequest
     public function rules(): array
     {
         return [
-            'documento' => ['required', 'string', 'regex:/^[0-9]{5,15}$/'],
+            // Aquí aún no se conoce el tipo: el formato por tipo se valida al crear la orden.
+            'documento' => ['required', 'string', 'regex:'.CrearOrdenRequest::DOCUMENTO],
         ];
     }
 
@@ -15,7 +16,7 @@ class ConsultarClienteRequest extends ApiFormRequest
     {
         return [
             'documento.required' => 'El documento es obligatorio',
-            'documento.regex' => 'El documento solo debe contener entre 5 y 15 números',
+            'documento.regex' => 'El documento solo debe contener entre 4 y 16 números',
         ];
     }
 }

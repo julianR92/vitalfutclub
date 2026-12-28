@@ -20,15 +20,21 @@
         ];
         $nombreEstadoCobro = [
             'programado' => 'programado', 'en_proceso' => 'en proceso', 'aprobado' => 'pagado',
-            'fallido' => 'sin pagar · reintentos agotados', 'cancelado' => 'anulado',
+            'fallido' => 'rechazado · sin más intentos', 'cancelado' => 'anulado',
         ];
         $nombreCobro = function ($cobro) {
             return ucfirst($cobro->concepto).' '.$cobro->numero_ciclo;
         };
-        // Mensualidad rechazada que sigue sin pagar: el plan está suspendido.
+        // Mensualidad rechazada que sigue en reintento: el plan está suspendido.
         $enMora = $cobros->first(function ($cobro) {
             return $cobro->esMensualidad() && $cobro->estaPendiente() && $cobro->intentos > 0;
         });
+        $maximoIntentos = (int) config('pagos.reintentos_max', 3);
+        // Rechazo definitivo (intentos agotados o tarjeta que no admite reintento).
+        $cobroFallido = $cobros->first(function ($cobro) {
+            return $cobro->estado === 'fallido';
+        });
+        $bajaPorRechazo = in_array($suscripcion->motivo_baja, [\App\Models\Suscripcion::BAJA_MORA, \App\Models\Suscripcion::BAJA_TARJETA], true);
     @endphp
 
     <div class="py-10">
@@ -53,13 +59,25 @@
                             <div class="bg-yellow-100 text-yellow-800 px-4 py-2 rounded mb-4">
                                 <b>Plan suspendido por falta de pago.</b>
                                 La {{ mb_strtolower($nombreCobro($enMora)) }} del {{ $enMora->fecha_programada->toDateString() }} fue rechazada
-                                {{ $enMora->intentos }} {{ $enMora->intentos === 1 ? 'vez' : 'veces' }} y el cliente no puede ingresar a clases.
+                                (intento {{ $enMora->intentos }} de {{ $maximoIntentos }}) y el cliente no puede ingresar a clases.
                                 @if($enMora->proximo_intento)
                                     Próximo intento automático: <b>{{ $enMora->proximo_intento->toDateString() }}</b>.
-                                @else
-                                    Ya no hay intentos automáticos: cóbrala desde aquí, recibe el pago en sede o cancela el débito.
                                 @endif
-                                La tarjeta sigue inscrita.
+                                Mientras queden intentos puedes cobrarla desde aquí o recibir el pago en sede.
+                                <b>Si el intento {{ $maximoIntentos }} se rechaza, el débito se da de baja y la tarjeta se elimina.</b>
+                            </div>
+                        @endif
+
+                        @if($bajaPorRechazo && $cobroFallido)
+                            <div class="bg-red-100 text-red-800 px-4 py-2 rounded mb-4">
+                                <b>{{ $suscripcion->estado === 'cancelada' ? 'Débito dado de baja' : 'Débito sin tarjeta' }}: {{ mb_strtolower($suscripcion->nombreMotivoBaja()) }}.</b>
+                                El cobro de {{ mb_strtolower($nombreCobro($cobroFallido)) }} fue rechazado{{ $cobroFallido->mensaje ? ' ('.rtrim($cobroFallido->mensaje, '.').')' : '' }}
+                                y la tarjeta se eliminó en la pasarela; no se harán más cobros.
+                                @if($suscripcion->estado === 'cancelada')
+                                    Para volver, el cliente se inscribe de nuevo por la web.
+                                @elseif($suscripcion->fecha_fin)
+                                    El plan sigue hasta el {{ $suscripcion->fecha_fin->toDateString() }}.
+                                @endif
                             </div>
                         @endif
 
@@ -87,7 +105,7 @@
                                 <p><b>Plan:</b> {{ optional($suscripcion->plan)->nombre_plan }}</p>
                                 <p><b>Sede:</b> {{ optional($suscripcion->sede)->nombre_sede ?? '—' }}</p>
                                 <p><b>Estado:</b> {{ $estados[$suscripcion->estado] ?? $suscripcion->estado }}
-                                    @if($suscripcion->motivo_baja) (motivo: {{ $suscripcion->motivo_baja }}) @endif
+                                    @if($suscripcion->motivo_baja) (motivo: {{ mb_strtolower($suscripcion->nombreMotivoBaja()) }}) @endif
                                 </p>
                                 <p><b>Inicio:</b> {{ $suscripcion->fecha_inicio->toDateString() }} · <b>Día de cobro:</b> {{ $suscripcion->dia_cobro }}</p>
                                 <p><b>Meses pagados:</b> {{ $suscripcion->ciclo_actual }}{{ $suscripcion->duracion_meses ? ' de '.$suscripcion->duracion_meses : ' (sin fecha de terminación)' }}</p>
@@ -293,6 +311,7 @@
                                                         <form method="POST" action="{{ route('suscripciones.cobros.reintentar', $cobro) }}" data-cobrar-ahora
                                                               data-concepto="{{ $cobro->concepto }}" data-numero="{{ $cobro->numero_ciclo }}"
                                                               data-monto="{{ $cobro->monto }}" data-intentos="{{ $cobro->intentos }}">
+                                                            <p class="text-xs text-gray-500 mb-1">Intento {{ $cobro->intentos + 1 }} de {{ $maximoIntentos }}</p>
                                                             @csrf
                                                             {{-- El envío lo intercepta la confirmación (script al final de la vista). --}}
                                                             <button type="submit" title="Cobrar con la tarjeta inscrita; pide confirmación antes de cobrar"
@@ -307,6 +326,10 @@
                                             </td>
                                             <td class="px-3 py-2 text-xs">
                                                 {{ $cobro->mensaje }}
+                                                @if($cobro->estado === 'fallido')
+                                                    <br><b>Tarjeta eliminada.</b>
+                                                    @if($suscripcion->motivo_baja) {{ $suscripcion->estado === 'cancelada' ? 'Débito dado de baja' : 'Sin más cobros' }}: {{ mb_strtolower($suscripcion->nombreMotivoBaja()) }}. @endif
+                                                @endif
                                                 @if($cobro->estado === 'aprobado' && $cobro->medio_pago)
                                                     <b>{{ $cobro->esPagoManual() ? 'Pago en sede:' : 'Pagado con:' }}</b> {{ $cobro->nombreMedioPago() }}
                                                     @if($cobro->pago_referencia) · Recibo {{ $cobro->pago_referencia }} @endif
@@ -347,7 +370,7 @@
                                             <td class="px-3 py-2 whitespace-nowrap">{{ optional($t->created_at)->format('Y-m-d H:i') }}</td>
                                             <td class="px-3 py-2">{{ $operaciones[$t->operacion] ?? $t->operacion }}{{ $t->operacion === 'collect' ? ' (intento '.$t->intento.')' : '' }}</td>
                                             <td class="px-3 py-2 text-xs">{{ $t->referencia }}<br><span class="text-gray-500">{{ $t->request_id ? 'requestId '.$t->request_id : '' }}</span></td>
-                                            <td class="px-3 py-2">{{ $pesos($t->monto) }}</td>
+                                            <td class="px-3 py-2 whitespace-nowrap">{{ $t->moneda ?: 'COP' }} {{ $pesos($t->monto) }}</td>
                                             <td class="px-3 py-2"><span class="px-2 py-1 rounded text-xs {{ $colorTransaccion[$t->estado] ?? 'bg-gray-100 text-gray-800' }}">{{ $t->estado }}</span></td>
                                             <td class="px-3 py-2">{{ $t->autorizacion }}</td>
                                             <td class="px-3 py-2 text-xs">{{ trim($t->razon.' '.$t->mensaje) }}</td>
@@ -470,7 +493,7 @@
                     } else {
                         lista.push('La cancelación queda efectiva el ' + datos.preaviso.efectiva + ' (preaviso de ' + datos.preaviso.dias + ' días).');
                         if (datos.pendiente && datos.preaviso.cobraPendiente && datos.enMora) {
-                            lista.push('La mensualidad del ' + datos.pendiente.fecha + ' por ' + pesos(datos.pendiente.monto) + ' sigue debiéndose: se puede cobrar o recibir en sede hasta la fecha efectiva. Si no se paga, el débito se cierra ese día.');
+                            lista.push('La mensualidad del ' + datos.pendiente.fecha + ' por ' + pesos(datos.pendiente.monto) + ' sigue en reintento: se puede cobrar o recibir en sede mientras queden intentos. Si se agotan, el débito se da de baja y la tarjeta se elimina.');
                         } else if (datos.pendiente && datos.preaviso.cobraPendiente) {
                             lista.push('Todavía se cobra la mensualidad del ' + datos.pendiente.fecha + ' por ' + pesos(datos.pendiente.monto) + ', y cualquier otra anterior a la fecha efectiva.');
                         } else {
@@ -480,7 +503,7 @@
                             lista.push('Se cobra una multa de ' + pesos(datos.preaviso.multa) + ' a la tarjeta inscrita.');
                         }
                         lista.push(datos.enMora
-                            ? 'El plan sigue suspendido mientras no se pague; la tarjeta se elimina cuando el débito termine.'
+                            ? 'El plan sigue suspendido mientras no se pague; la tarjeta se elimina cuando el débito termine o se agoten los intentos.'
                             : 'El cliente entrena hasta que termine el último periodo pagado; después se elimina la tarjeta.');
                     }
 
@@ -625,7 +648,7 @@
 
             function consecuencias(cobro) {
                 var intento = cobro.intentos + 1;
-                var quedanAutomaticos = intento < contexto.maximo;
+                var esUltimo = intento >= contexto.maximo;
                 var esMensualidad = cobro.concepto === 'mensualidad';
                 var lista = [];
 
@@ -633,24 +656,27 @@
                     + (cobro.concepto === 'multa' ? '' : ' ' + cobro.numero)
                     + ' por ' + pesos(cobro.monto)
                     + (contexto.tarjeta ? ' a la ' + contexto.tarjeta + '.' : ' a la tarjeta inscrita.'));
-                lista.push('Es el intento ' + intento + (quedanAutomaticos || intento === contexto.maximo ? ' de ' + contexto.maximo : ' (los ' + contexto.maximo + ' automáticos ya se agotaron)') + '.');
+                lista.push('Es el intento ' + intento + ' de ' + contexto.maximo + (esUltimo ? ': el ÚLTIMO permitido.' : '.'));
 
                 if (esMensualidad) {
                     lista.push('Si se aprueba, el plan queda activo y el cliente recibe la factura por correo.');
-                    lista.push('Si la tarjeta lo rechaza, el plan queda suspendido' + (quedanAutomaticos
-                        ? ' y se programa otro intento automático en ' + contexto.intervalo + ' días.'
-                        : ' y no quedan intentos automáticos: habrá que cobrar de nuevo o recibir el pago en sede.'));
+                    lista.push(esUltimo
+                        ? 'Si la tarjeta lo rechaza, el débito se da de baja y la tarjeta se elimina: el cliente tendrá que inscribirse de nuevo por la web.'
+                        : 'Si la tarjeta lo rechaza, el plan queda suspendido y se programa otro intento automático en ' + contexto.intervalo + ' días.');
                 } else {
                     lista.push('Si se aprueba, el cliente recibe el aviso por correo.');
-                    lista.push(quedanAutomaticos
-                        ? 'Si la tarjeta lo rechaza, se programa otro intento automático en ' + contexto.intervalo + ' días.'
-                        : 'Si la tarjeta lo rechaza, el cobro sigue pendiente y se avisa a administración.');
+                    lista.push(esUltimo
+                        ? 'Si la tarjeta lo rechaza, la tarjeta se elimina, no se cobra nada más y el plan termina al final del periodo ya pagado.'
+                        : 'Si la tarjeta lo rechaza, se programa otro intento automático en ' + contexto.intervalo + ' días.');
                 }
 
-                lista.push('La tarjeta inscrita no se elimina por un rechazo.');
+                lista.push('Si el banco indica que la tarjeta no se puede volver a cobrar (vencida, bloqueada, reportada), se elimina de inmediato aunque queden intentos.');
 
-                // "esUltimo" solo cambia el color del aviso: ya no hay baja automática.
-                return { lista: lista, esUltimo: false };
+                if (esUltimo) {
+                    lista.push('Si prefieres no arriesgar el último intento, recibe el pago en sede.');
+                }
+
+                return { lista: lista, esUltimo: esUltimo };
             }
 
             // Nodos de texto, no HTML: el nombre del cliente lo escribió una persona.

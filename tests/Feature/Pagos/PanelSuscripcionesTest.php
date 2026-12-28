@@ -201,45 +201,118 @@ class PanelSuscripcionesTest extends TestCase
         }
     }
 
-    public function test_el_admin_cobra_desde_el_panel_un_cobro_con_los_reintentos_agotados(): void
+    public function test_cobrar_ahora_cuenta_dentro_de_los_tres_intentos_y_el_ultimo_rechazo_da_de_baja(): void
     {
-        $this->rechazarEn(['2027-02-10', '2027-02-13', '2027-02-16']);
+        // Intento 1: el cron del día de cobro.
+        $this->rechazarEn(['2027-02-10']);
         $cobro = $this->mensualidadDos();
-        $this->assertSame('fallido', $cobro->estado);
-        $this->assertSame(Suscripcion::ESTADO_EN_MORA, $this->suscripcion->fresh()->estado);
+        $this->assertSame('programado', $cobro->estado);
+        $this->assertSame(1, $cobro->intentos);
 
-        Carbon::setTestNow(Carbon::parse('2027-02-20 11:00:00', 'America/Bogota'));
+        Carbon::setTestNow(Carbon::parse('2027-02-11 11:00:00', 'America/Bogota'));
         Sanctum::actingAs($this->admin);
 
-        // El detalle avisa la suspensión y sigue ofreciendo cobrar y recibir el pago.
+        // El detalle avisa la suspensión, en qué intento va y qué pasa si se agotan.
         $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()
             ->assertSee('el cliente no puede ingresar a clases')
-            ->assertSee('Ya no hay intentos automáticos')
+            ->assertSee('intento 1 de 3')
+            ->assertSee('Intento 2 de 3')
+            ->assertSee('el débito se da de baja y la tarjeta se elimina')
+            ->assertDontSee('La tarjeta sigue inscrita')
             ->assertSee('data-concepto="mensualidad"', false)
-            ->assertSee('data-intentos="3"', false)
+            ->assertSee('data-intentos="1"', false)
             ->assertSee('id="form-pago-sede"', false)
             ->assertSee('id="form-descuento"', false);
 
-        // La tarjeta sigue sin fondos: no hay baja ni se elimina la tarjeta.
-        $this->p2pColaCobros = ['REJECTED'];
+        // Intento 2 desde el panel: rechazado, queda un intento.
+        $this->p2pColaCobros = ['REJECTED', 'REJECTED'];
         $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertSessionHas('error');
-        $this->assertSame('fallido', $cobro->fresh()->estado);
-        $this->assertSame(4, $cobro->fresh()->intentos);
+        $cobro->refresh();
+        $this->assertSame('programado', $cobro->estado);
+        $this->assertSame(2, $cobro->intentos);
         $this->assertSame(Suscripcion::ESTADO_EN_MORA, $this->suscripcion->fresh()->estado);
         $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado);
 
-        // El cliente fondea la tarjeta y el admin cobra de nuevo.
-        $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertSessionHas('success');
+        // Intento 3 desde el panel: último. Baja del débito e invalidación del token.
+        $this->post(route('suscripciones.cobros.reintentar', $cobro))
+            ->assertSessionHas('error', function ($mensaje) {
+                return strpos($mensaje, 'el débito fue dado de baja y la tarjeta eliminada') !== false;
+            });
 
+        $cobro->refresh();
         $this->suscripcion->refresh();
-        $this->assertSame('aprobado', $cobro->fresh()->estado);
-        $this->assertSame(Suscripcion::ESTADO_ACTIVA, $this->suscripcion->estado);
-        $this->assertSame('2027-03-10', $this->suscripcion->proximo_cobro->toDateString(), 'conserva la fecha original');
-        $this->assertSame(1, PerPLanes::where('suscripcion_id', $this->suscripcion->id)->where('estado', 1)->count());
+        $this->assertSame('fallido', $cobro->estado);
+        $this->assertSame(3, $cobro->intentos);
+        $this->assertSame(Suscripcion::ESTADO_CANCELADA, $this->suscripcion->estado);
+        $this->assertSame(Suscripcion::BAJA_MORA, $this->suscripcion->motivo_baja);
+        $this->assertSame(TokenPago::ESTADO_INVALIDADO, TokenPago::firstOrFail()->estado);
+        $this->assertSame(1, $this->p2pInvalidaciones);
+        $this->assertCount(4, $this->p2pCobros, 'el alta, 1 intento del cron y 2 del panel');
+
+        // Ya no existe un cuarto intento, ni pago en sede, ni descuento sobre ese cobro.
+        $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertSessionHas('error');
+        $this->post(route('suscripciones.pagos-en-sede', $this->suscripcion), ['cobro_id' => $cobro->id, 'medio' => 'efectivo'])
+            ->assertSessionHas('error');
+        $this->post(route('suscripciones.cobros.descuento', $cobro), ['tipo' => 'porcentaje', 'cantidad' => 10, 'motivo' => 'Fuera de tiempo'])
+            ->assertSessionHas('error');
+        $this->assertCount(4, $this->p2pCobros);
+        $this->assertSame(3, $cobro->fresh()->intentos);
+        $this->assertSame('fallido', $cobro->fresh()->estado);
+
+        // El detalle muestra la baja y su motivo, y no ofrece cobrar ni recibir el pago.
+        $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()
+            ->assertSee('Débito dado de baja')
+            ->assertSee('se agotaron los intentos de cobro')
+            ->assertSee('Tarjeta eliminada.')
+            ->assertDontSee('data-concepto=', false)
+            ->assertDontSee('id="form-pago-sede"', false);
 
         // Queda quién lanzó cada cobro.
         $this->assertSame(2, \App\Models\PagoAuditoria::where('entidad_tipo', 'cobro')->where('entidad_id', $cobro->id)
             ->where('evento', 'intento_enviado')->where('origen', 'admin')->where('user_id', $this->admin->id)->count());
+    }
+
+    public function test_el_admin_cobra_desde_el_panel_un_cobro_en_reintento_y_reactiva_el_plan(): void
+    {
+        $this->rechazarEn(['2027-02-10', '2027-02-13']);
+        $cobro = $this->mensualidadDos();
+        $this->assertSame(2, $cobro->intentos);
+
+        // El cliente fondea la tarjeta y el admin cobra el tercer intento sin esperar al cron.
+        Carbon::setTestNow(Carbon::parse('2027-02-14 11:00:00', 'America/Bogota'));
+        Sanctum::actingAs($this->admin);
+        $this->get(route('suscripciones.show', $this->suscripcion))->assertOk()->assertSee('Intento 3 de 3');
+        $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertSessionHas('success');
+
+        $this->suscripcion->refresh();
+        $this->assertSame('aprobado', $cobro->fresh()->estado);
+        $this->assertSame(3, $cobro->fresh()->intentos);
+        $this->assertSame(Suscripcion::ESTADO_ACTIVA, $this->suscripcion->estado);
+        $this->assertSame('2027-03-10', $this->suscripcion->proximo_cobro->toDateString(), 'conserva la fecha original');
+        $this->assertSame(1, PerPLanes::where('suscripcion_id', $this->suscripcion->id)->where('estado', 1)->count());
+        $this->assertSame(TokenPago::ESTADO_ACTIVO, TokenPago::firstOrFail()->estado);
+        $this->assertSame(0, $this->p2pInvalidaciones);
+    }
+
+    public function test_despues_de_tres_rechazos_del_cron_el_panel_no_puede_cobrar_ni_recibir_el_pago(): void
+    {
+        $this->rechazarEn(['2027-02-10', '2027-02-13', '2027-02-16']);
+        $cobro = $this->mensualidadDos();
+        $this->assertSame('fallido', $cobro->estado);
+        $this->assertSame(Suscripcion::ESTADO_CANCELADA, $this->suscripcion->fresh()->estado);
+        $enviados = count($this->p2pCobros);
+
+        Carbon::setTestNow(Carbon::parse('2027-02-20 11:00:00', 'America/Bogota'));
+        Sanctum::actingAs($this->admin);
+
+        $this->post(route('suscripciones.cobros.reintentar', $cobro))->assertSessionHas('error');
+        $this->post(route('suscripciones.pagos-en-sede', $this->suscripcion), ['cobro_id' => $cobro->id, 'medio' => 'efectivo'])
+            ->assertSessionHas('error');
+
+        $this->assertCount($enviados, $this->p2pCobros, 'ningún cuarto intento posible desde el panel');
+        $this->assertSame('fallido', $cobro->fresh()->estado);
+        $this->assertNull($cobro->fresh()->medio_pago);
+        $this->get(route('suscripciones.index'))->assertOk();
     }
 
     public function test_el_admin_recibe_un_pago_en_sede_y_pasa_a_la_siguiente_cuota(): void

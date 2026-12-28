@@ -60,6 +60,10 @@ Route::middleware('auth:sanctum')->group(function () {
     // Endpoint 5: Get all visible plans by city
     Route::get('/ciudades/{ciudadId}/planes', [CiudadApiController::class, 'getPlanesByCiudad']);
 
+    // Datos públicos del comercio (Panel → Empresa) para textos legales,
+    // página de resultado y avisos de pago pendiente.
+    Route::get('/comercio', [CheckoutApiController::class, 'comercio']);
+
     // ========================================
     // Checkout en línea (docs/API_PAGOS.md)
     // ========================================

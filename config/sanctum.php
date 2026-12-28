@@ -44,7 +44,10 @@ return [
     |
     */
 
-    'expiration' => null,
+    // Minutos de vida de un token de la API (0 o vacío = no vence). La landing
+    // pide uno nuevo sola cuando recibe un 401, así que vencerlos no la afecta
+    // y evita que un token copiado sirva para siempre.
+    'expiration' => ((int) env('SANCTUM_EXPIRATION', 720)) ?: null,
 
     /*
     |--------------------------------------------------------------------------

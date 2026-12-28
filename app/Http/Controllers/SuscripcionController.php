@@ -39,7 +39,9 @@ class SuscripcionController extends Controller
         'intento_enviado' => 'Cobro enviado a la tarjeta',
         'aprobado' => 'Cobro aprobado',
         'rechazado_reintento' => 'Cobro rechazado (queda reintento)',
-        'fallido' => 'Cobro rechazado (sin más reintentos)',
+        'fallido' => 'Cobro rechazado definitivo (tarjeta eliminada)',
+        'fin_por_tarjeta' => 'Sin tarjeta: termina al fin del periodo pagado',
+        'referencia_no_coincide' => 'Referencia devuelta distinta a la enviada',
         'pago_manual' => 'Pago recibido en sede',
         'descuento_aplicado' => 'Descuento aplicado',
         'descuento_retirado' => 'Descuento retirado',
@@ -49,7 +51,7 @@ class SuscripcionController extends Controller
         'al_dia' => 'Débito al día',
         'activada' => 'Débito activado',
         'cancelacion_solicitada' => 'Cancelación registrada',
-        'baja' => 'Baja inmediata',
+        'baja' => 'Baja del débito',
         'terminada' => 'Débito terminado',
         'sin_mas_cobros' => 'Sin más cobros programados',
         'congelacion' => 'Congelación',
@@ -206,9 +208,10 @@ class SuscripcionController extends Controller
     }
 
     /**
-     * Cobra ahora con la tarjeta inscrita un cobro que ya venció: el del día,
-     * uno en reintento o uno que agotó los cobros automáticos (p. ej. el
-     * cliente avisa que ya fondeó la tarjeta).
+     * Cobra ahora con la tarjeta inscrita un cobro que ya venció: el del día
+     * o uno en reintento (p. ej. el cliente avisa que ya fondeó la tarjeta).
+     * Cuenta dentro del máximo de intentos: si es el último y se rechaza, la
+     * tarjeta se elimina y el débito termina igual que con el cron.
      */
     public function reintentarCobro(Request $request, SuscripcionCobro $cobro, SuscripcionService $servicio)
     {
@@ -234,14 +237,22 @@ class SuscripcionController extends Controller
             return back()->with('error', 'No fue posible procesar el cobro. Revisa el log de pagos.');
         }
 
-        $rechazo = 'Cobro rechazado: '.($resultado->mensaje ?: 'sin detalle').'.';
+        $rechazo = 'Cobro rechazado: '.rtrim($resultado->mensaje ?: 'sin detalle', '.').'.';
         $suspendido = $resultado->esMensualidad() ? ' El plan sigue suspendido.' : '';
+        $maximo = (int) config('pagos.reintentos_max', 3);
+        $debito = $cobro->suscripcion->fresh();
+
+        // Rechazo definitivo: la tarjeta ya se eliminó en la pasarela.
+        $definitivo = $debito && $debito->estado === Suscripcion::ESTADO_CANCELADA
+            ? ' No quedan intentos o el banco no permite reintentar: el débito fue dado de baja y la tarjeta eliminada. El cliente puede inscribirse de nuevo por la web.'
+            : ' No quedan intentos o el banco no permite reintentar: la tarjeta fue eliminada y no se harán más cobros. El plan sigue hasta el '
+                .($debito && $debito->fecha_fin ? $debito->fecha_fin->toDateString() : 'fin del periodo pagado').'.';
 
         $mensajes = [
             SuscripcionCobro::ESTADO_APROBADO => ['success', 'Cobro aprobado.'.($resultado->esMensualidad() ? ' El plan quedó activo.' : '')],
-            SuscripcionCobro::ESTADO_PROGRAMADO => ['error', $rechazo.$suspendido.' Queda programado otro intento automático el '
-                .optional($resultado->proximo_intento)->toDateString().'.'],
-            SuscripcionCobro::ESTADO_FALLIDO => ['error', $rechazo.$suspendido.' No quedan intentos automáticos: cobra de nuevo cuando el cliente confirme, o recibe el pago por otro medio.'],
+            SuscripcionCobro::ESTADO_PROGRAMADO => ['error', $rechazo.$suspendido.' Fue el intento '.$resultado->intentos.' de '.$maximo
+                .'; el siguiente intento automático es el '.optional($resultado->proximo_intento)->toDateString().'.'],
+            SuscripcionCobro::ESTADO_FALLIDO => ['error', $rechazo.$definitivo],
             SuscripcionCobro::ESTADO_EN_PROCESO => ['success', 'La pasarela aún no confirma el resultado; se actualizará automáticamente.'],
             SuscripcionCobro::ESTADO_CANCELADO => ['error', 'El cobro ya no aplica: '.($resultado->mensaje ?: 'sin detalle').'.'],
         ];
@@ -445,7 +456,7 @@ class SuscripcionController extends Controller
         $estado = $request->query('estado');
         $buscar = trim((string) $request->query('buscar'));
 
-        $ordenes = OrdenPago::with('plan', 'persona', 'suscripcion')
+        $ordenes = OrdenPago::with('plan', 'persona', 'suscripcion', 'transacciones')
             ->when(in_array($estado, array_merge(OrdenPago::ESTADOS_ABIERTOS, OrdenPago::ESTADOS_FINALES), true), function ($q) use ($estado) {
                 $q->where('estado', $estado);
             })

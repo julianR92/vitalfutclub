@@ -19,7 +19,7 @@ class PlacetoPayClientTest extends TestCase
     private function datosSesion(): array
     {
         return [
-            'referencia' => 'VFO1-ABCD',
+            'referencia' => 'VFO1ABCD',
             'descripcion' => 'Plan de prueba',
             'total' => 129900,
             'pagador' => [
@@ -54,7 +54,7 @@ class PlacetoPayClientTest extends TestCase
                 && $auth['login'] === 'login-de-pruebas'
                 && hash_equals($esperado, $auth['tranKey'])
                 && $cuerpo['payment']['amount'] === ['currency' => 'COP', 'total' => 129900]
-                && $cuerpo['payment']['reference'] === 'VFO1-ABCD'
+                && $cuerpo['payment']['reference'] === 'VFO1ABCD'
                 && $cuerpo['buyer']['mobile'] === '+573001112233'
                 && ! isset($cuerpo['subscription']);
         });
@@ -100,7 +100,7 @@ class PlacetoPayClientTest extends TestCase
         $notificacion = [
             'status' => ['status' => 'APPROVED', 'reason' => '00', 'message' => 'ok', 'date' => '2026-12-09T12:00:00-05:00'],
             'requestId' => 1234,
-            'reference' => 'VFO1-ABCD',
+            'reference' => 'VFO1ABCD',
         ];
 
         $this->assertTrue($cliente->firmaValida($notificacion + ['signature' => 'sha256:'.hash('sha256', $base)]));

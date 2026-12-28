@@ -6,6 +6,8 @@ use Livewire\Component;
 use App\Models\Persona;
 use Illuminate\Support\Facades\Auth;
 use App\Models\PerPLanes;
+use App\Models\Suscripcion;
+use App\Models\TransaccionPago;
 use Illuminate\Support\Facades\DB;
 use SimpleSoftwareIO\QrCode\Facades\QrCode;
 
@@ -25,6 +27,17 @@ class Historico extends Component
         {
                 return view('livewire.persona.historico', [
         'personas' => $this->persona,
+        // Histórico de transacciones en línea (recomendación de la pasarela):
+        // últimos 5 pagos con fecha, referencia, autorización, estado y valor.
+        'pagosEnLinea' => TransaccionPago::where('persona_id', Auth::user()->persona_id)
+            ->whereIn('operacion', [TransaccionPago::OP_SESION_PAGO, TransaccionPago::OP_COLLECT])
+            ->orderByDesc('id')
+            ->limit(5)
+            ->get(),
+        'debito' => Suscripcion::with('token', 'plan')
+            ->where('persona_id', Auth::user()->persona_id)
+            ->orderByDesc('id')
+            ->first(),
         'planes' => PerPLanes::join('planes', 'planes.id', '=', 'per_planes.plan_id')
             ->join('factura', 'factura.per_plan_id', '=', 'per_planes.id')
             ->leftJoin('ingreso', 'ingreso.per_plan_id', '=', 'per_planes.id')

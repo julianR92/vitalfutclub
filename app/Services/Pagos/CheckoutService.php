@@ -56,6 +56,9 @@ class CheckoutService
             'puede_comprar' => $bloqueo === null,
             'motivo_bloqueo' => $bloqueo ? $bloqueo['codigo'] : null,
             'mensaje_bloqueo' => $bloqueo ? $bloqueo['mensaje'] : null,
+            // Pago en curso: qué transacción es y a dónde acudir.
+            'pago_pendiente' => $bloqueo['pago_pendiente'] ?? null,
+            'contacto' => isset($bloqueo['pago_pendiente']) ? ComercioPresenter::contacto() : null,
         ];
     }
 
@@ -111,7 +114,10 @@ class CheckoutService
             $bloqueo = $this->elegibilidad->bloqueoPorDocumento($documento);
 
             if ($bloqueo) {
-                throw new CheckoutException($bloqueo['mensaje'], 409, $bloqueo['codigo']);
+                throw new CheckoutException($bloqueo['mensaje'], 409, $bloqueo['codigo'], [], isset($bloqueo['pago_pendiente']) ? [
+                    'pago_pendiente' => $bloqueo['pago_pendiente'],
+                    'contacto' => ComercioPresenter::contacto(),
+                ] : []);
             }
 
             $persona = Persona::where('documento', $documento)->first();
@@ -119,6 +125,10 @@ class CheckoutService
             $esSuscripcion = $plan->esSuscripcion();
 
             $this->exigirConsentimientos($datos, $esSuscripcion);
+
+            // Indicador MIT/CIT de la sesión. Se resuelve antes de crear la
+            // orden: un valor mal configurado no debe dejar una orden a medias.
+            $iniciador = $this->pasarela->indicador($esSuscripcion ? 'sesion_suscripcion' : 'sesion_pago');
 
             $incluyeSeguro = $this->incluyeSeguro($plan, $persona, ! empty($datos['incluir_seguro']));
             $montoPlan = $esSuscripcion ? $plan->valorMes(1) : (int) round($plan->precio_final);
@@ -175,7 +185,7 @@ class CheckoutService
                     'user_agent' => isset($contexto['user_agent']) ? mb_substr((string) $contexto['user_agent'], 0, 255) : null,
                 ]);
 
-                $orden->referencia = 'VFO'.$orden->id.'-'.Str::upper(Str::random(4));
+                $orden->referencia = self::referenciaOrden((int) $orden->id);
                 $orden->save();
 
                 return $orden;
@@ -186,14 +196,33 @@ class CheckoutService
                 'incluye_seguro' => $incluyeSeguro, 'cliente_existia' => (bool) $persona,
             ]);
 
-            return $this->abrirSesion($orden, $plan);
+            return $this->abrirSesion($orden, $plan, $iniciador);
         } finally {
             $candado->release();
         }
     }
 
+    /**
+     * Referencia de la orden: "VFO" + id + 4 letras. Solo letras y números
+     * (la certificación exige una referencia alfanumérica de máximo 32). El
+     * sufijo no lleva dígitos para que el id se distinga sin separador y la
+     * referencia del primer cobro ("...C1") nunca coincida con la de otra
+     * orden.
+     */
+    public static function referenciaOrden(int $ordenId): string
+    {
+        $letras = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+        $sufijo = '';
+
+        for ($i = 0; $i < 4; $i++) {
+            $sufijo .= $letras[random_int(0, strlen($letras) - 1)];
+        }
+
+        return 'VFO'.$ordenId.$sufijo;
+    }
+
     /** Abre la sesión en la pasarela y deja la orden lista para redirigir. */
-    private function abrirSesion(OrdenPago $orden, Plan $plan): OrdenPago
+    private function abrirSesion(OrdenPago $orden, Plan $plan, ?string $iniciador = null): OrdenPago
     {
         $expira = Carbon::now()->addMinutes((int) config('placetopay.expiracion_minutos', 20));
         $retorno = $this->urlResultado($orden);
@@ -210,6 +239,7 @@ class CheckoutService
             'ip' => $orden->ip,
             'user_agent' => $orden->user_agent ?: 'Desconocido',
             'expira' => $expira,
+            'iniciador' => $iniciador,
         ];
 
         $transaccion = $this->transacciones->abrir($orden->referencia, [
@@ -218,7 +248,13 @@ class CheckoutService
             'persona_id' => $orden->persona_id,
             'monto' => $orden->esSuscripcion() ? 0 : $orden->monto_total,
             'ip_address' => $orden->ip,
-            'request_data' => ['reference' => $orden->referencia, 'total' => $orden->monto_total, 'tipo' => $orden->tipo],
+            'request_data' => array_filter([
+                'reference' => $orden->referencia, 'total' => $orden->monto_total, 'tipo' => $orden->tipo,
+                // Evidencia del indicador enviado (certificación).
+                'initiatorIndicator' => $iniciador,
+            ], function ($valor) {
+                return $valor !== null;
+            }),
         ]);
 
         try {

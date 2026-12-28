@@ -15,7 +15,7 @@ class Suscripcion extends Model
     protected $table = 'suscripciones';
 
     const ESTADO_ACTIVA = 'activa';
-    const ESTADO_EN_MORA = 'en_mora';                               // mensualidad sin pagar: plan suspendido, tarjeta inscrita
+    const ESTADO_EN_MORA = 'en_mora';                               // mensualidad rechazada en reintento: plan suspendido
     const ESTADO_CANCELACION_PROGRAMADA = 'cancelacion_programada'; // sin más cobros, servicio hasta fecha_fin
     const ESTADO_CANCELADA = 'cancelada';
     const ESTADO_FINALIZADA = 'finalizada';                         // se cobró el último mes del plan
@@ -26,10 +26,20 @@ class Suscripcion extends Model
     /** Estados en los que se siguen programando mensualidades. */
     const ESTADOS_COBRABLES = [self::ESTADO_ACTIVA, self::ESTADO_EN_MORA];
 
-    const BAJA_MORA = 'mora';
+    const BAJA_MORA = 'mora';                 // se agotaron los intentos de cobro
+    const BAJA_TARJETA = 'tarjeta_invalida';  // rechazo no recuperable (tarjeta vencida, bloqueada, reportada...)
     const BAJA_CLIENTE = 'cliente';
     const BAJA_ADMIN = 'admin';
     const BAJA_FIN_PLAN = 'fin_plan';
+
+    /** Texto de cada motivo de baja para el panel. */
+    const MOTIVOS_BAJA = [
+        self::BAJA_MORA => 'Se agotaron los intentos de cobro',
+        self::BAJA_TARJETA => 'La tarjeta inscrita ya no se puede cobrar',
+        self::BAJA_CLIENTE => 'Solicitud del cliente',
+        self::BAJA_ADMIN => 'Administración',
+        self::BAJA_FIN_PLAN => 'Terminó el plan',
+    ];
 
     protected $fillable = [
         'uuid', 'persona_id', 'plan_id', 'sede_id', 'orden_id', 'token_id', 'estado',
@@ -116,6 +126,15 @@ class Suscripcion extends Model
                 $q->where('documento', $documento);
             })
             ->exists();
+    }
+
+    public function nombreMotivoBaja(): ?string
+    {
+        if ($this->motivo_baja === null || $this->motivo_baja === '') {
+            return null;
+        }
+
+        return self::MOTIVOS_BAJA[$this->motivo_baja] ?? $this->motivo_baja;
     }
 
     public function esVigente(): bool

@@ -49,7 +49,7 @@ class TokenPago extends Model
     /** Texto para mostrar al cliente o al admin: "Visa terminada en 1111". */
     public function getDescripcionAttribute(): string
     {
-        $franquicia = $this->franquicia_nombre ?: ($this->franquicia ?: 'Tarjeta');
+        $franquicia = \App\Services\Pagos\Franquicias::nombre($this->franquicia, $this->franquicia_nombre) ?: 'Tarjeta';
 
         return $this->ultimos_digitos
             ? "{$franquicia} terminada en {$this->ultimos_digitos}"

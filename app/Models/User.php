@@ -25,6 +25,10 @@ class User extends Authenticatable
     const ROL_PROFESOR = 'profesor';
     const ROL_RECEPCION = 'recepcion';
     const ROL_CLIENTE = 'cliente';
+    // Usuario con el que la landing pública obtiene su token de la API. Su
+    // contraseña es pública (va en el JavaScript de la landing): no entra al
+    // panel ni figura en ningún `role:` de routes/web.php.
+    const ROL_SERVICIO = 'servicio';
 
     /**
      * The attributes that are mass assignable.
@@ -126,6 +130,12 @@ class User extends Authenticatable
     public function isAdmin(): bool
     {
         return $this->rol === self::ROL_ADMIN;
+    }
+
+    /** Usuario de servicio de la landing: solo API, nunca panel. */
+    public function esServicio(): bool
+    {
+        return $this->rol === self::ROL_SERVICIO;
     }
 
     /**
